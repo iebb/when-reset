@@ -837,6 +837,8 @@ struct AccountSettingsView: View {
             "this account’s browser session cookie"
         case .antigravity:
             "this account’s Google OAuth tokens"
+        case .magpie:
+            "the Magpie gateway address and optional access key"
         case .compatibleAPI:
             "this account’s endpoint URL and API key"
         case .newAPI:
@@ -1856,6 +1858,8 @@ private struct WorkerLinkReviewView: View {
             "Browser session remains on this device"
         case .antigravity:
             "Google OAuth tokens remain on this device"
+        case .magpie:
+            "Gateway address and optional access key in Keychain"
         case .compatibleAPI:
             "Endpoint and API key remain on this device"
         case .newAPI:

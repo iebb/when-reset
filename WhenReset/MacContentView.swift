@@ -445,7 +445,7 @@ private struct MacAccountDetailView: View {
             "this account’s browser session cookie"
         case .antigravity:
             "this account’s Google OAuth tokens"
-        case .compatibleAPI, .newAPI:
+        case .compatibleAPI, .newAPI, .magpie:
             "this account’s endpoint URL and API key"
         }
     }
@@ -2407,6 +2407,8 @@ private struct MacAddAccountView: View {
             antigravityLinker
         case "compatible_api":
             compatibleLinker
+        case "magpie":
+            MagpieLinkView(relinkingAccount: relinkingAccount)
         case "zai", "minimax", "synthetic", "ollama_cloud", "warp", "openrouter",
              "fireworks", "deepseek", "poe":
             apiKeyLinker(provider)

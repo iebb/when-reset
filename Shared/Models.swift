@@ -13,6 +13,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
     case warp = "warp"
     case antigravity = "antigravity"
     case compatibleAPI = "compatible_api"
+    case magpie
     case openAIAPI = "openai_api"
     case anthropicAPI = "anthropic_api"
     case newAPI = "new_api"
@@ -35,6 +36,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .warp: "Warp"
         case .antigravity: "Antigravity"
         case .compatibleAPI: "Compatible API"
+        case .magpie: "Magpie"
         case .openAIAPI: "OpenAI API"
         case .anthropicAPI: "Anthropic API"
         case .newAPI: "New API-compatible"
@@ -45,12 +47,12 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    var supportsBankedResets: Bool { self == .chatGPT }
+    var supportsBankedResets: Bool { self == .chatGPT || self == .magpie }
 
     /// Browser sessions, experimental OAuth credentials, and user-selected URLs remain on-device.
     var supportsOffDeviceMonitoring: Bool {
         switch self {
-        case .githubCopilot, .ollamaCloud, .antigravity, .compatibleAPI, .newAPI:
+        case .githubCopilot, .ollamaCloud, .antigravity, .compatibleAPI, .magpie, .newAPI:
             false
         default:
             true
@@ -95,6 +97,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .warp: "Monthly request credits"
         case .antigravity: "Gemini, Claude, and GPT quota pools"
         case .compatibleAPI: "Reset windows from a compatible endpoint"
+        case .magpie: "Account quotas from your Magpie gateway"
         case .openAIAPI: "Organization API spend and budget balance"
         case .anthropicAPI: "Organization API spend and budget balance"
         case .newAPI: "API-key balance from a compatible gateway"
@@ -116,7 +119,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .miniMax: "MiniMaxLogo"
         case .openAIAPI: "ChatGPTLogo"
         case .anthropicAPI: "ClaudeLogo"
-        case .synthetic, .ollamaCloud, .warp, .antigravity, .compatibleAPI, .newAPI,
+        case .synthetic, .ollamaCloud, .warp, .antigravity, .compatibleAPI, .magpie, .newAPI,
              .openRouter, .fireworksAI, .deepSeek, .poe: nil
         }
     }
@@ -134,6 +137,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .warp: "terminal.fill"
         case .antigravity: "sparkles"
         case .compatibleAPI: "network"
+        case .magpie: "bird.fill"
         case .openAIAPI: "dollarsign.gauge.chart.lefthalf.righthalf"
         case .anthropicAPI: "dollarsign.gauge.chart.lefthalf.righthalf"
         case .newAPI: "creditcard.fill"

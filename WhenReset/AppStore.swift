@@ -1962,7 +1962,7 @@ final class AppStore {
                 deviceLink = .init(providerID: .githubCopilot, verificationURL: link.verificationURL,
                                    userCode: link.userCode, expiresAt: link.expiresAt)
             case .claude, .zai, .miniMax, .synthetic, .ollamaCloud, .warp,
-                 .antigravity, .compatibleAPI, .openAIAPI, .anthropicAPI, .newAPI,
+                 .antigravity, .compatibleAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
                  .openRouter, .fireworksAI, .deepSeek, .poe:
                 throw ProviderError.server(400, "This provider does not use device linking.")
             }
@@ -1996,7 +1996,7 @@ final class AppStore {
                 guard let copilotLink else { throw ProviderError.invalidResponse }
                 identity = try await copilotProvider.finishLink(copilotLink)
             case .claude, .zai, .miniMax, .synthetic, .ollamaCloud, .warp,
-                 .antigravity, .compatibleAPI, .openAIAPI, .anthropicAPI, .newAPI,
+                 .antigravity, .compatibleAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
                  .openRouter, .fireworksAI, .deepSeek, .poe:
                 throw ProviderError.invalidResponse
             }
@@ -2279,6 +2279,14 @@ final class AppStore {
             errorMessage = error.localizedDescription
             isLinking = false
             return false
+        }
+    }
+
+    @discardableResult
+    func addMagpieAccount(endpoint: String, key: String, card: MagpieCard,
+                          replacing account: MonitoredAccount?) async -> Bool {
+        await addLinkedIdentity(providerID: .magpie, replacing: account) {
+            try MagpieProvider.identity(endpoint: endpoint, key: key, card: card)
         }
     }
 
@@ -2608,6 +2616,8 @@ final class AppStore {
                     account: effectiveAccount,
                     credentials: credentials
                 )
+            case .magpie:
+                snapshot = try await MagpieProvider().fetchUsage(account: effectiveAccount, credentials: credentials)
             case .compatibleAPI:
                 snapshot = try await compatibleAPIProvider.fetchUsage(
                     account: effectiveAccount,
@@ -2955,7 +2965,8 @@ final class AppStore {
     }
 
     func canConfigureDeviceUsageUpload(for account: MonitoredAccount) -> Bool {
-        guard !account.isDemo,
+        guard account.providerID != .magpie,
+              !account.isDemo,
               !account.isRemoteOnly,
               !account.usesWorkerAsCredentialAuthority,
               hasLocalCredentials(for: account),

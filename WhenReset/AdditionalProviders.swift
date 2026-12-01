@@ -1,4 +1,5 @@
 import CryptoKit
+import CoreFoundation
 import Foundation
 import Security
 
@@ -928,7 +929,7 @@ struct NewAPIProvider {
     }
 }
 
-private enum AdditionalProviderParsing {
+enum AdditionalProviderParsing {
     static let maximumResponseBytes = 1_048_576
 
     static func dictionary(_ value: Any?) -> [String: Any]? {
@@ -946,22 +947,29 @@ private enum AdditionalProviderParsing {
     }
 
     static func number(_ value: Any?) -> Double? {
-        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? NSNumber {
+            guard CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite else { return nil }
+            return value.doubleValue
+        }
         guard let text = string(value) else { return nil }
         let normalized = text
             .replacingOccurrences(of: "$", with: "")
             .replacingOccurrences(of: ",", with: "")
             .replacingOccurrences(of: "%", with: "")
-        return Double(normalized)
+        guard let number = Double(normalized), number.isFinite else { return nil }
+        return number
     }
 
     static func integer(_ value: Any?) -> Int? {
-        number(value).map { Int($0) }
+        guard let number = number(value), number >= Double(Int.min), number < Double(Int.max) else { return nil }
+        return Int(number)
     }
 
     static func date(_ value: Any?) -> Date? {
         if let number = number(value), number > 0 {
-            return Date(timeIntervalSince1970: number > 10_000_000_000 ? number / 1_000 : number)
+            let seconds = number > 10_000_000_000 ? number / 1_000 : number
+            guard seconds <= 253_402_300_799 else { return nil }
+            return Date(timeIntervalSince1970: seconds)
         }
         guard let text = string(value) else { return nil }
         let fractional = ISO8601DateFormatter()
@@ -1051,7 +1059,7 @@ private final class AdditionalProviderRedirectBlocker: NSObject, URLSessionTaskD
     }
 }
 
-private enum AdditionalProviderNetworking {
+enum AdditionalProviderNetworking {
     private static let redirectBlocker = AdditionalProviderRedirectBlocker()
 
     static func data(
@@ -2425,7 +2433,7 @@ struct CompatibleAPIProvider {
               components.query == nil, components.fragment == nil else {
             throw AdditionalProviderError.invalidEndpoint
         }
-        let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
         guard scheme == "https" || (scheme == "http" && loopback) else {
             throw AdditionalProviderError.invalidEndpoint
         }

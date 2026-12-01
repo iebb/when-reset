@@ -333,6 +333,8 @@ struct AddAccountView: View {
             antigravityLinker
         case .compatibleAPI:
             compatibleAPILinker
+        case .magpie:
+            MagpieLinkView(relinkingAccount: relinkingAccount)
         case .openAIAPI:
             openAIAPILinker
         case .anthropicAPI:
@@ -376,7 +378,7 @@ struct AddAccountView: View {
         case .githubCopilot:
             "Uses GitHub device authorization. Exact Copilot quotas come from an undocumented endpoint and may change."
         case .claude, .zai, .miniMax, .synthetic, .ollamaCloud, .warp,
-             .antigravity, .compatibleAPI, .openAIAPI, .anthropicAPI, .newAPI,
+             .antigravity, .compatibleAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
              .openRouter, .fireworksAI, .deepSeek, .poe:
             ""
         }

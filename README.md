@@ -23,6 +23,7 @@ A small SwiftUI iOS monitor for AI coding usage limits and reset times.
 - New API-compatible key allowance, usage, remaining balance, and expiry
 - Experimental Antigravity OAuth quota monitoring for Gemini, Claude, and GPT pools
 - A generic on-device HTTPS usage adapter, including Sub2API-style `/v1/usage` responses
+- Magpie account discovery, cached quota windows, and banked reset credits
 - Provider marks in the app, widgets, and Live Activity
 - Duration-classified 5-hour and weekly usage windows with live countdowns
 - Nearest banked reset expiry with a day-aware countdown and exact local time
@@ -93,6 +94,7 @@ the variable after investigating; never put the private key in the variable or r
 - Ollama Cloud currently exposes quota windows on its signed-in settings page, not through its API-key endpoints. Its session cookie therefore remains on-device.
 - Antigravity uses Google OAuth and internal Cloud Code Assist quota endpoints. The mobile callback is completed by pasting the localhost URL, and its tokens remain on-device because the protocol is experimental.
 - Compatible API accounts issue only `GET` requests to the exact user-entered HTTPS endpoint (or loopback HTTP), send a bearer key, cap responses at 1 MiB, and require explicit percentages or counters plus future reset timestamps. Their URL and key remain on-device.
+- To connect Magpie, choose **Add account → Magpie**, enter the gateway URL, discover accounts, and select one. On the same Mac, use `http://127.0.0.1:3425`. From an iPhone or another computer, use the gateway’s HTTPS address and a key with quota access. When Reset reads `/v1/magpie/quotas?kept=1` on-device. If discovery is empty, refresh Usage in Magpie to populate its cache. Accounts need a timed quota window or banked reset credits to appear.
 
 When Reset tracks recurring coding-plan allowances and explicitly linked API billing accounts. The private and first-party-compatible integrations may change without notice. No provider token is written to app snapshots, logs, or user defaults.
 
