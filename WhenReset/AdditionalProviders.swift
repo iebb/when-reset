@@ -2135,7 +2135,7 @@ struct AntigravityProvider {
                 resetsAt: entry.reset,
                 windowMinutes: minutes,
                 kind: kind,
-                identifier: id
+                identifier: id, quotaPool: family
             ))
         }
         guard !windows.isEmpty else { throw AdditionalProviderError.noResettableQuota("Antigravity") }
@@ -2450,9 +2450,16 @@ struct CompatibleAPIProvider {
         collectWindowCandidates(payload, inheritedName: nil, into: &candidates, depth: 0)
         var windows: [UsageWindow] = []
         var seen: Set<String> = []
-        for candidate in candidates {
-            guard let window = compatibleWindow(candidate.value, fallbackName: candidate.name, now: now),
-                  seen.insert(window.metricID).inserted else { continue }
+        let parsed = candidates.compactMap { candidate -> (name: String, window: UsageWindow)? in
+            compatibleWindow(candidate.value, fallbackName: candidate.name, now: now).map { (candidate.name, $0) }
+        }
+        let counts = Dictionary(grouping: parsed, by: { $0.window.metricID }).mapValues(\.count)
+        for candidate in parsed {
+            var window = candidate.window
+            if (counts[window.metricID] ?? 0) > 1 {
+                window.identifier = "\(window.metricID):\(AdditionalProviderParsing.fingerprint(candidate.name))"
+            }
+            guard seen.insert(window.metricID).inserted else { continue }
             windows.append(window)
         }
         guard !windows.isEmpty else {
@@ -2497,12 +2504,17 @@ struct CompatibleAPIProvider {
         if hasPercent, hasReset {
             result.append((inheritedName ?? "limit", root))
         }
-        for (key, value) in root {
+        for key in root.keys.sorted() {
+            let value = root[key]
+            let path = inheritedName.map { "\($0).\(key)" } ?? key
             if let child = value as? [String: Any] {
-                collectWindowCandidates(child, inheritedName: key, into: &result, depth: depth + 1)
+                collectWindowCandidates(child, inheritedName: path, into: &result, depth: depth + 1)
             } else if let children = value as? [[String: Any]] {
-                for child in children {
-                    collectWindowCandidates(child, inheritedName: key, into: &result, depth: depth + 1)
+                for (index, child) in children.enumerated() {
+                    let label = AdditionalProviderParsing.firstString(child, keys: [
+                        "title", "displayName", "name", "label", "id", "metricID", "metric_id",
+                    ]) ?? String(index)
+                    collectWindowCandidates(child, inheritedName: "\(path).\(label)", into: &result, depth: depth + 1)
                 }
             }
         }

@@ -10,12 +10,27 @@ struct MacContentView: View {
     @State private var showingRemoteWorkerAccounts = false
     @State private var pendingWorkerLink: WorkerLinkDraft?
     @State private var workerLinkError: String?
+    @State private var accountQuery = ""
+    @State private var providerFilter: ProviderID?
+    @State private var quotaFilter = AccountQuotaFilter.all
+    @AppStorage("accountQuotaSort.v1") private var quotaSort = AccountQuotaSort.added
+    @State private var dashboardDate = Date.now
 
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
+                Section {
+                    QuotaOverview(accounts: store.accounts, snapshots: dashboardSnapshots,
+                                  failures: Set(store.refreshFailures.keys), now: dashboardDate, select: selectAccount)
+                    AccountBrowserControls(providers: linkedProviders, provider: $providerFilter,
+                                           filter: $quotaFilter, sort: $quotaSort)
+                }
                 Section("Accounts") {
-                    ForEach(store.accounts) { account in
+                    if visibleAccounts.isEmpty, !store.accounts.isEmpty {
+                        Text("No matching accounts").foregroundStyle(.secondary)
+                        Button("Clear filters") { accountQuery = ""; providerFilter = nil; quotaFilter = .all }
+                    }
+                    ForEach(visibleAccounts) { account in
                         HStack(spacing: 10) {
                             ProviderIcon(providerID: account.providerID,
                                          symbolName: account.customSymbolName)
@@ -38,6 +53,7 @@ struct MacContentView: View {
                 }
             }
             .navigationTitle("When Reset")
+            .searchable(text: $accountQuery, prompt: "Search accounts or plans")
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 18) {
                     Button {
@@ -110,6 +126,25 @@ struct MacContentView: View {
         .onOpenURL(perform: stageWorkerLink)
         .onAppear { repairSelection() }
         .onChange(of: store.accounts.map(\.id)) { _, _ in repairSelection() }
+        .onChange(of: visibleAccounts.map(\.id)) { _, _ in
+            if !visibleAccounts.contains(where: { $0.id == selection }) { selection = visibleAccounts.first?.id }
+        }
+        .onChange(of: linkedProviders) { _, providers in
+            if let providerFilter, !providers.contains(providerFilter) { self.providerFilter = nil }
+        }
+        .trackQuotaChanges(in: dashboardSnapshots, now: $dashboardDate)
+    }
+
+    private var dashboardSnapshots: [UUID: UsageSnapshot] { store.dashboardSnapshots }
+
+    private var linkedProviders: [ProviderID] {
+        ProviderID.allCases.filter { provider in store.accounts.contains { $0.providerID == provider } }
+    }
+
+    private var visibleAccounts: [MonitoredAccount] {
+        QuotaDashboard.accounts(store.accounts, snapshots: dashboardSnapshots,
+            failures: Set(store.refreshFailures.keys), query: accountQuery, provider: providerFilter,
+            filter: quotaFilter, sort: quotaSort, now: dashboardDate)
     }
 
     private var selectedAccount: MonitoredAccount? {
@@ -130,7 +165,19 @@ struct MacContentView: View {
         }
     }
 
+    private func selectAccount(_ id: UUID) {
+        accountQuery = ""
+        providerFilter = nil
+        quotaFilter = .all
+        selection = store.accounts.contains { $0.id == id } ? id : nil
+    }
+
     private func stageWorkerLink(_ url: URL) {
+        if let link = AccountLink(url: url) {
+            selectAccount(link.accountID)
+            if link.refresh { store.refreshFromWidget(link.accountID) }
+            return
+        }
         do {
             pendingWorkerLink = .pairing(try WorkerLinkPayload.parse(url))
         } catch {
@@ -203,7 +250,11 @@ private struct MacAccountDetailView: View {
                 }
 
                 if let snapshot {
-                    usageSection(snapshot)
+                    QuotaClock(snapshot: snapshot) { now in
+                        usageSection(snapshot, now: now)
+                        SnapshotFreshnessLabel(snapshot: snapshot.filtered(using: store.settings(for: currentAccount)),
+                                               now: now)
+                    }
                 } else {
                     ContentUnavailableView(
                         "No usage yet",
@@ -326,10 +377,10 @@ private struct MacAccountDetailView: View {
     }
 
     @ViewBuilder
-    private func usageSection(_ snapshot: UsageSnapshot) -> some View {
+    private func usageSection(_ snapshot: UsageSnapshot, now: Date) -> some View {
         let settings = store.settings(for: currentAccount)
         let visibleWindows = MacUsagePresentation.visibleWindows(in: snapshot, settings: settings)
-        let availableResetCount = MacUsagePresentation.availableResetCount(in: snapshot)
+        let availableResetCount = MacUsagePresentation.availableResetCount(in: snapshot, after: now)
         let showsBankedResets = settings.showBankedResets && availableResetCount > 0
         if visibleWindows.isEmpty && !showsBankedResets && snapshot.apiBalance == nil {
             ContentUnavailableView(
@@ -341,10 +392,21 @@ private struct MacAccountDetailView: View {
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 14)], spacing: 14) {
                 if let balance = snapshot.apiBalance {
-                    MacAPIBalanceCard(balance: balance)
+                    if balance.isExpired(at: now) {
+                        PendingQuotaLabel(title: balance.title, keyExpired: (balance.accessExpiresAt ?? .distantFuture) <= now)
+                    } else {
+                        MacAPIBalanceCard(balance: balance)
+                    }
                 }
                 ForEach(visibleWindows, id: \.metricID) { window in
-                    MacUsageWindowCard(window: window)
+                    if window.resetsAt <= now {
+                        PendingQuotaLabel(title: window.displayTitle)
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            MacUsageWindowCard(window: window)
+                            ForecastLabel(window: window, snapshot: snapshot, now: now)
+                        }
+                    }
                 }
                 if showsBankedResets {
                     MacBankedResetCard(snapshot: snapshot, count: availableResetCount)
@@ -358,6 +420,10 @@ private struct MacAccountDetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("Notify about detected resets", isOn: accountSetting(\.notifyAboutResets))
                 Toggle("Notify at scheduled reset time", isOn: accountSetting(\.notifyAtScheduledReset))
+                if !currentAccount.isDemo && (snapshot?.supportsLowQuotaAlerts != false
+                        || store.settings(for: currentAccount).lowQuotaThreshold != nil) {
+                    LowQuotaControls(threshold: accountSetting(\.lowQuotaThreshold))
+                }
                 if currentAccount.providerID.supportsBankedResets {
                     Toggle("Show banked resets", isOn: accountSetting(\.showBankedResets))
                 }
@@ -445,7 +511,7 @@ private struct MacAccountDetailView: View {
             "this account’s browser session cookie"
         case .antigravity:
             "this account’s Google OAuth tokens"
-        case .compatibleAPI, .newAPI, .magpie:
+        case .compatibleAPI, .newAPI, .cliProxyAPI, .magpie:
             "this account’s endpoint URL and API key"
         }
     }
@@ -538,7 +604,7 @@ private struct MacAccountDetailView: View {
         }
     }
 
-    private func accountSetting(_ keyPath: WritableKeyPath<AccountMonitorSettings, Bool>) -> Binding<Bool> {
+    private func accountSetting<Value>(_ keyPath: WritableKeyPath<AccountMonitorSettings, Value>) -> Binding<Value> {
         Binding(
             get: { store.settings(for: currentAccount)[keyPath: keyPath] },
             set: { value in
@@ -1643,7 +1709,7 @@ struct MacMenuBarView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(displayedTargets) { target in
-                        MacMenuStatusRow(target: target, now: now)
+                        MacMenuStatusRow(target: target, now: now, hideNames: store.hidesAccountNames)
                         if target.id != displayedTargets.last?.id {
                             Divider().padding(.leading, 48)
                         }
@@ -1682,6 +1748,8 @@ struct MacMenuBarView: View {
 private struct MacMenuStatusRow: View {
     let target: MacStatusTarget
     let now: Date
+    let hideNames: Bool
+    private var displayName: String { hideNames ? target.providerID.displayName : target.accountName }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1689,7 +1757,7 @@ private struct MacMenuStatusRow: View {
                 .frame(width: 28, height: 28)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(target.accountName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(displayName).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text(target.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
@@ -1705,7 +1773,7 @@ private struct MacMenuStatusRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(target.accountName), \(target.title)")
+        .accessibilityLabel("\(displayName), \(target.title)")
         .accessibilityValue(accessibilityValue)
     }
 
@@ -1730,6 +1798,14 @@ struct MacSettingsView: View {
     var body: some View {
         Form {
             Section {
+                Toggle("Smart refresh", isOn: Binding(
+                    get: { store.refreshSettings.smartRefresh },
+                    set: { value in
+                        var settings = store.refreshSettings
+                        settings.smartRefresh = value
+                        store.setRefreshSettings(settings)
+                    }
+                ))
                 Picker("Update frequency", selection: refreshInterval) {
                     ForEach(RefreshInterval.inAppOptions, id: \.self) { interval in
                         Text(interval.title).tag(interval)
@@ -1738,8 +1814,10 @@ struct MacSettingsView: View {
             } header: {
                 Text("Updates")
             } footer: {
-                Text("When Reset checks all local accounts at this interval while the app is running. Manual refresh remains available when automatic updates are off.")
+                Text("Smart refresh checks overdue limits while active and retries failed updates with increasing delays. The interval controls regular checks.")
             }
+
+            Section("Privacy") { AccountPrivacyToggle() }
 
             Section("Notifications") {
                 Toggle("Unexpected or early resets", isOn: notificationSetting(\.notifyAboutUnexpectedResets))
@@ -1831,7 +1909,9 @@ struct MacSettingsView: View {
         } message: {
             Text("Remote-only accounts will remain visible but cannot refresh until this Mac is linked again.")
         }
-        .onOpenURL { stageWorkerLink($0.absoluteString) }
+        .onOpenURL { url in
+            if AccountLink(url: url) == nil { stageWorkerLink(url.absoluteString) }
+        }
     }
 
     private var refreshInterval: Binding<RefreshInterval> {
@@ -2184,6 +2264,7 @@ private struct MacAddAccountView: View {
     let relinkingAccount: MonitoredAccount?
 
     @State private var selectedProvider: ProviderID?
+    @State private var providerSearch = ""
     @State private var secret = ""
     @State private var endpoint = ""
     @State private var providerName = ""
@@ -2212,6 +2293,7 @@ private struct MacAddAccountView: View {
     private var providers: [ProviderID] {
         ProviderAvailability.providerChoices(locale: locale,
                                              relinkingProvider: relinkingAccount?.providerID)
+            .filter { relinkingAccount != nil || QuotaDashboard.providerMatches($0, query: providerSearch) }
     }
 
     var body: some View {
@@ -2291,6 +2373,10 @@ private struct MacAddAccountView: View {
                             }
                         }
                         Section("Connect a provider") {
+                            TextField("Search providers or quota types", text: $providerSearch)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityLabel("Search providers")
+                            if providers.isEmpty { Text("No matching providers").foregroundStyle(.secondary) }
                             ForEach(providers, id: \.rawValue) { provider in
                                 Button {
                                     selectedProvider = provider
@@ -2407,6 +2493,8 @@ private struct MacAddAccountView: View {
             antigravityLinker
         case "compatible_api":
             compatibleLinker
+        case "cliproxy_api":
+            CLIProxyLinkView(relinkingAccount: relinkingAccount)
         case "magpie":
             MagpieLinkView(relinkingAccount: relinkingAccount)
         case "zai", "minimax", "synthetic", "ollama_cloud", "warp", "openrouter",

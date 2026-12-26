@@ -97,6 +97,14 @@ struct UsageActivityAttributes: ActivityAttributes {
             self.updatedAt = updatedAt
         }
 
+        func displayTargets(at now: Date, hideNames: Bool) -> [UsageActivityTarget] {
+            targets.filter { $0.expiresAt > now }.map { target in
+                var result = target
+                if hideNames { result.accountName = target.providerID.displayName }
+                return result
+            }
+        }
+
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             let updatedAt = try values.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .now

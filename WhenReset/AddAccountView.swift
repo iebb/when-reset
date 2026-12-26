@@ -9,6 +9,7 @@ struct AddAccountView: View {
     let relinkingAccount: MonitoredAccount?
     @State private var completionTask: Task<Void, Never>?
     @State private var selectedProvider: ProviderID?
+    @State private var providerSearch = ""
     @State private var claudeCode = ""
     @State private var zaiAPIKey = ""
     @State private var miniMaxAPIKey = ""
@@ -163,6 +164,10 @@ struct AddAccountView: View {
                     }
                 }
 
+                if availableProviders.isEmpty, !providerSearch.isEmpty {
+                    ContentUnavailableView.search(text: providerSearch)
+                }
+
                 if store.accounts.isEmpty, relinkingAccount == nil {
                     demoCard
                 }
@@ -171,13 +176,14 @@ struct AddAccountView: View {
             .padding(.vertical, 22)
         }
         .background(Color(.systemGroupedBackground))
+        .searchable(text: $providerSearch, prompt: "Search providers or quota types")
     }
 
     private var availableProviders: [ProviderID] {
         ProviderAvailability.providerChoices(
             locale: locale,
             relinkingProvider: relinkingAccount?.providerID
-        )
+        ).filter { relinkingAccount != nil || QuotaDashboard.providerMatches($0, query: providerSearch) }
     }
 
     private var remoteWorkerImportRefreshID: String {
@@ -333,6 +339,8 @@ struct AddAccountView: View {
             antigravityLinker
         case .compatibleAPI:
             compatibleAPILinker
+        case .cliProxyAPI:
+            CLIProxyLinkView(relinkingAccount: relinkingAccount)
         case .magpie:
             MagpieLinkView(relinkingAccount: relinkingAccount)
         case .openAIAPI:
@@ -370,15 +378,15 @@ struct AddAccountView: View {
     private func deviceLinkDescription(_ provider: ProviderID) -> String {
         switch provider {
         case .chatGPT:
-            "Uses the same secure device-link flow as Codex. Your token is stored only in this device’s Keychain."
+            "Uses the same secure device-link flow as Codex. Your token is stored in Keychain and can sync via iCloud Keychain."
         case .grok:
-            "Uses xAI’s Grok Build device authorization flow. When Reset requests only identity, offline access, and Grok CLI API access; tokens are stored in Keychain."
+            "Uses xAI’s Grok Build device authorization flow. When Reset requests only identity, offline access, and Grok CLI API access. Tokens can sync via iCloud Keychain."
         case .kimi:
             "Uses Kimi Code’s device authorization flow. This integration relies on Kimi’s public first-party client and is experimental."
         case .githubCopilot:
             "Uses GitHub device authorization. Exact Copilot quotas come from an undocumented endpoint and may change."
         case .claude, .zai, .miniMax, .synthetic, .ollamaCloud, .warp,
-             .antigravity, .compatibleAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
+             .antigravity, .compatibleAPI, .cliProxyAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
              .openRouter, .fireworksAI, .deepSeek, .poe:
             ""
         }
@@ -386,7 +394,7 @@ struct AddAccountView: View {
 
     private var claudeLinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Sign in with Claude using the same PKCE OAuth flow as Claude Code. Access and refresh tokens are stored only in this device’s Keychain.")
+            Text("Sign in with Claude using the same PKCE OAuth flow as Claude Code. Access and refresh tokens are stored in Keychain and can sync via iCloud Keychain.")
                 .font(.subheadline).foregroundStyle(.secondary)
             Button {
                 store.beginClaudeLink()
@@ -406,7 +414,7 @@ struct AddAccountView: View {
 
     private var zaiLinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Enter the plan-specific API key from your Z.AI account. It is used only to read Coding Plan quota data and is stored in this device’s Keychain.")
+            Text("Enter the plan-specific API key from your Z.AI account. It is used only to read Coding Plan quota data and is stored in iCloud Keychain.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -437,7 +445,7 @@ struct AddAccountView: View {
 
     private var miniMaxLinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Enter the Subscription Key from Billing → Token Plan. When Reset uses it only with MiniMax’s quota endpoint and stores it in this device’s Keychain.")
+            Text("Enter the Subscription Key from Billing → Token Plan. When Reset uses it only with MiniMax’s quota endpoint and stores it in iCloud Keychain.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -496,7 +504,7 @@ struct AddAccountView: View {
 
     private var ollamaCloudLinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Ollama API keys do not expose Cloud quota. Paste the Cookie request header from ollama.com/settings; it stays in this device’s Keychain and cannot be enabled for server monitoring.")
+            Text("Ollama API keys do not expose Cloud quota. Paste the Cookie request header from ollama.com/settings. It can sync via iCloud Keychain. Server monitoring is unavailable.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             providerSecretField("Cookie request header", text: $ollamaCookie)
@@ -551,7 +559,7 @@ struct AddAccountView: View {
 
     private var antigravityLinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Experimental: enter the installed-app OAuth configuration used by your Antigravity setup, then sign in with Google. It is stored in Keychain with your tokens and is never included in When Reset’s source or sent to its Worker.")
+            Text("Experimental: enter the installed-app OAuth configuration used by your Antigravity setup, then sign in with Google. It can sync via iCloud Keychain with your tokens and is never included in When Reset’s source or sent to its Worker.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             TextField("OAuth client ID", text: $antigravityClientID)
@@ -592,7 +600,7 @@ struct AddAccountView: View {
 
     private var compatibleAPILinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Connect an HTTPS endpoint that returns reset windows as JSON, including Sub2API’s GET /v1/usage shape. The URL and bearer key stay on-device to prevent a self-hosted Worker from requesting arbitrary hosts.")
+            Text("Connect an HTTPS endpoint that returns reset windows as JSON, including Sub2API’s GET /v1/usage shape. The URL and key can sync via iCloud Keychain. They are never sent to a Worker.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             TextField("Provider name", text: $compatibleName)
@@ -712,7 +720,7 @@ struct AddAccountView: View {
 
     private var newAPILinker: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Connect a New API or One API-compatible service using its OpenAI-style billing endpoints. When Reset reads the API key’s total allowance, usage, remaining balance, and expiry. Custom endpoints stay on-device.")
+            Text("Connect a New API or One API-compatible service using its OpenAI-style billing endpoints. When Reset reads the API key’s total allowance, usage, remaining balance, and expiry. The URL and key can sync via iCloud Keychain. They are never sent to a Worker.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             TextField("Provider name", text: $newAPIName)

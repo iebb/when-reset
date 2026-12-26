@@ -11,13 +11,15 @@ enum AppLinks {
 struct ContentView: View {
     private enum Tab: Hashable { case usage, settings }
 
+    @Environment(AppStore.self) private var store
+    @State private var usagePath: [UUID] = []
     @State private var selectedTab = Tab.usage
     @State private var pendingWorkerLink: WorkerLinkDraft?
     @State private var workerLinkError: String?
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            UsageTabView()
+            UsageTabView(path: $usagePath)
                 .tabItem { Label("Usage", systemImage: "chart.bar.fill") }
                 .tag(Tab.usage)
             SettingsView(onStageWorkerLink: stageWorkerLink)
@@ -25,6 +27,12 @@ struct ContentView: View {
                 .tag(Tab.settings)
         }
         .onOpenURL { url in
+            if let link = AccountLink(url: url) {
+                selectedTab = .usage
+                usagePath = [link.accountID]
+                if link.refresh { store.refreshFromWidget(link.accountID) }
+                return
+            }
             do {
                 let payload = try WorkerLinkPayload.parse(url)
                 selectedTab = .settings
@@ -53,16 +61,37 @@ struct ContentView: View {
 }
 
 private struct UsageTabView: View {
+    @Binding var path: [UUID]
     @Environment(AppStore.self) private var store
     @State private var showingAddAccount = false
     @State private var relinkingAccount: MonitoredAccount?
     @State private var accountPendingRemoval: MonitoredAccount?
+    @State private var accountQuery = ""
+    @State private var providerFilter: ProviderID?
+    @State private var quotaFilter = AccountQuotaFilter.all
+    @AppStorage("accountQuotaSort.v1") private var quotaSort = AccountQuotaSort.added
+    @State private var dashboardDate = Date.now
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
                 if store.accounts.isEmpty { emptyState }
                 else { accountList }
+            }
+            .navigationDestination(for: UUID.self) { id in
+                if let account = store.accounts.first(where: { $0.id == id }) {
+                    List { accountSection(account) }
+                        .navigationTitle(account.resolvedDisplayName)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .refreshable { await store.refresh(account) }
+                        .toolbar {
+                            Button("Refresh", systemImage: "arrow.clockwise") {
+                                Task { await store.refresh(account) }
+                            }.disabled(store.refreshingIDs.contains(id))
+                        }
+                } else {
+                    ContentUnavailableView("Account unavailable", systemImage: "person.crop.circle.badge.questionmark")
+                }
             }
             .navigationTitle(store.accounts.isEmpty ? "When Reset" : "Usage")
             .navigationBarTitleDisplayMode(store.accounts.isEmpty ? .inline : .automatic)
@@ -121,40 +150,80 @@ private struct UsageTabView: View {
 
     private var accountList: some View {
         List {
-            ForEach(store.accounts) { account in
-                let snapshot = store.snapshots[account.id]
-                let failure = store.refreshFailures[account.id]
-                Section {
-                    if let failure {
-                        AccountFailureView(
-                            account: account,
-                            failure: failure,
-                            cachedAt: snapshot?.fetchedAt,
-                            retry: { Task { await store.refresh(account) } },
-                            relink: { relinkingAccount = account },
-                            remove: { accountPendingRemoval = account }
-                        )
-                    }
-                    if let snapshot {
-                        UsageCard(snapshot: snapshot.filtered(using: store.settings(for: account)))
-                    } else if failure == nil {
-                        HStack { ProgressView(); Text("Loading usage…").foregroundStyle(.secondary) }
-                    } else {
-                        Label("No cached usage is available", systemImage: "tray")
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    ProviderSectionHeader(
-                        account: account,
-                        plan: snapshot?.plan ?? account.plan,
-                        failure: failure
-                    )
-                }
-                .swipeActions {
-                    Button("Remove", role: .destructive) { accountPendingRemoval = account }
+            Section {
+                QuotaOverview(accounts: store.accounts, snapshots: dashboardSnapshots,
+                              failures: Set(store.refreshFailures.keys), now: dashboardDate) { path = [$0] }
+                AccountBrowserControls(providers: linkedProviders, provider: $providerFilter,
+                                       filter: $quotaFilter, sort: $quotaSort)
+            }
+            if visibleAccounts.isEmpty {
+                ContentUnavailableView {
+                    Label("No matching accounts", systemImage: "magnifyingglass")
+                } description: {
+                    Text("Try another search or clear the filters.")
+                } actions: {
+                    Button("Clear filters") { accountQuery = ""; providerFilter = nil; quotaFilter = .all }
                 }
             }
+            ForEach(visibleAccounts) { account in
+                accountSection(account)
+            }
         }.listStyle(.insetGrouped)
+        .searchable(text: $accountQuery, prompt: "Search accounts, providers, or plans")
+        .onChange(of: linkedProviders) { _, providers in
+            if let providerFilter, !providers.contains(providerFilter) { self.providerFilter = nil }
+        }
+        .trackQuotaChanges(in: dashboardSnapshots, now: $dashboardDate)
+    }
+
+    private func accountSection(_ account: MonitoredAccount) -> some View {
+        let snapshot = store.snapshots[account.id]
+        let failure = store.refreshFailures[account.id]
+        return Section {
+            if let failure {
+                AccountFailureView(
+                    account: account,
+                    failure: failure,
+                    cachedAt: snapshot?.fetchedAt,
+                    retry: { Task { await store.refresh(account) } },
+                    relink: { relinkingAccount = account },
+                    remove: { accountPendingRemoval = account }
+                )
+            }
+            if let snapshot {
+                UsageCard(snapshot: snapshot.filtered(using: store.settings(for: account)))
+            } else if store.refreshingIDs.contains(account.id) {
+                HStack { ProgressView(); Text("Loading usage…").foregroundStyle(.secondary) }
+            } else if failure == nil {
+                Button("Load usage", systemImage: "arrow.clockwise") {
+                    Task { await store.refresh(account) }
+                }
+            } else {
+                Label("No cached usage is available", systemImage: "tray")
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            ProviderSectionHeader(
+                account: account,
+                plan: snapshot?.plan ?? account.plan,
+                failure: failure
+            )
+        }
+        .swipeActions {
+            Button("Remove", role: .destructive) { accountPendingRemoval = account }
+        }
+    }
+
+    private var dashboardSnapshots: [UUID: UsageSnapshot] { store.dashboardSnapshots }
+
+    private var linkedProviders: [ProviderID] {
+        ProviderID.allCases.filter { provider in store.accounts.contains { $0.providerID == provider } }
+    }
+
+    private var visibleAccounts: [MonitoredAccount] {
+        QuotaDashboard.accounts(store.accounts, snapshots: dashboardSnapshots,
+            failures: Set(store.refreshFailures.keys), query: accountQuery, provider: providerFilter,
+            filter: quotaFilter, sort: quotaSort, now: dashboardDate)
     }
 }
 
@@ -352,7 +421,7 @@ private struct AccountFailureView: View {
                     .foregroundStyle(.secondary)
             }
             if let cachedAt {
-                Text("Showing the latest saved usage from \(cachedAt, style: .relative).")
+                Text("Last successful update \(cachedAt, style: .relative) ago.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -569,11 +638,13 @@ struct AccountSettingsView: View {
                 }
             }
             if !account.isDemo {
-                if !(store.snapshots[account.id]?.usageWindows.isEmpty ?? false) {
+                let sample = store.snapshots[account.id]
+                if sample?.supportsLowQuotaAlerts != false || settings.lowQuotaThreshold != nil {
                     Section {
                         Toggle("Notify About Detected Resets", isOn: $settings.notifyAboutResets)
                         Toggle("Notify at Scheduled Reset Time",
                                isOn: $settings.notifyAtScheduledReset)
+                        LowQuotaControls(threshold: $settings.lowQuotaThreshold)
                     } header: {
                         Text("Notifications")
                     } footer: {
@@ -617,7 +688,7 @@ struct AccountSettingsView: View {
                     if currentAccount.isRemoteOnly {
                         Text("Server-side refreshes and silent pushes are the only update source. Local provider refresh and sign-in are unavailable.")
                     } else if !currentAccount.providerID.supportsOffDeviceMonitoring {
-                        Text("This provider’s credentials stay on this device and cannot be uploaded for off-device monitoring.")
+                        Text("Credentials can sync via iCloud Keychain. Worker monitoring is unavailable.")
                     } else if store.pushServerSettings.mode == .disabled {
                         Text("Configure a self-hosted server in Settings first.")
                     } else {
@@ -837,6 +908,8 @@ struct AccountSettingsView: View {
             "this account’s browser session cookie"
         case .antigravity:
             "this account’s Google OAuth tokens"
+        case .cliProxyAPI:
+            "the CLIProxyAPI management key, stored in Keychain"
         case .magpie:
             "the Magpie gateway address and optional access key"
         case .compatibleAPI:
@@ -1380,7 +1453,11 @@ struct SettingsView: View {
                     Toggle("Notify at Scheduled Reset Time",
                            isOn: $notificationSettings.notifyAtScheduledReset)
                 }
+                Section("Privacy") { AccountPrivacyToggle() }
                 Section("Refresh") {
+                    Toggle("Smart refresh", isOn: $refreshSettings.smartRefresh)
+                    Text("Check overdue limits while active and retry failed updates with increasing delays.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Picker("In app", selection: $refreshSettings.inAppInterval) {
                         ForEach(RefreshInterval.inAppOptions, id: \.self) { interval in
                             Text(interval.title).tag(interval)
@@ -1750,7 +1827,7 @@ private struct WorkerLinkReviewView: View {
                                             .frame(width: 26, height: 26)
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(account.resolvedDisplayName)
-                                            Text("Credentials remain on this device")
+                                            Text("Credentials can sync via iCloud Keychain")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -1853,17 +1930,19 @@ private struct WorkerLinkReviewView: View {
         case .openAIAPI, .anthropicAPI:
             "Organization Admin API key"
         case .githubCopilot:
-            "Credentials remain on this device"
+            "Credentials can sync via iCloud Keychain"
         case .ollamaCloud:
-            "Browser session remains on this device"
+            "Session can sync via iCloud Keychain"
         case .antigravity:
-            "Google OAuth tokens remain on this device"
+            "Google tokens can sync via iCloud Keychain"
+        case .cliProxyAPI:
+            "Management key remains in Keychain"
         case .magpie:
             "Gateway address and optional access key in Keychain"
         case .compatibleAPI:
-            "Endpoint and API key remain on this device"
+            "Endpoint and key can sync via iCloud Keychain"
         case .newAPI:
-            "Endpoint and API key remain on this device"
+            "Endpoint and key can sync via iCloud Keychain"
         }
     }
 
@@ -2186,24 +2265,41 @@ struct UsageCard: View {
     let snapshot: UsageSnapshot
 
     var body: some View {
+        QuotaClock(snapshot: snapshot) { now in
+            content(at: now)
+        }
+    }
+
+    private func content(at now: Date) -> some View {
         VStack(spacing: 16) {
             if let balance = snapshot.apiBalance {
-                APIBalanceRow(balance: balance)
+                if balance.isExpired(at: now) {
+                    PendingQuotaLabel(title: balance.title, keyExpired: (balance.accessExpiresAt ?? .distantFuture) <= now)
+                } else {
+                    APIBalanceRow(balance: balance)
+                }
             }
-            if snapshot.availableResetCount > 0 || !snapshot.availableResetCredits.isEmpty {
-                BankedResetBar(snapshot: snapshot)
+            if snapshot.remainingResetCount(at: now) > 0 {
+                BankedResetBar(snapshot: snapshot, now: now)
             }
-            if snapshot.usageWindows.isEmpty, snapshot.apiBalance == nil {
+            if snapshot.usageWindows.isEmpty, snapshot.apiBalance == nil, snapshot.remainingResetCount(at: now) == 0 {
                 Label("No resettable limits reported", systemImage: "checkmark.circle")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ForEach(Array(snapshot.usageWindows.enumerated()), id: \.offset) { _, window in
-                    LimitRow(window: window)
+                    if window.resetsAt <= now {
+                        PendingQuotaLabel(title: window.displayTitle)
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            LimitRow(window: window)
+                            ForecastLabel(window: window, snapshot: snapshot, now: now)
+                        }
+                    }
                 }
             }
-            HStack { Text("Updated"); Spacer(); Text(snapshot.fetchedAt, style: .relative) }.font(.caption2).foregroundStyle(.tertiary)
+            SnapshotFreshnessLabel(snapshot: snapshot, now: now)
         }.padding(.vertical, 6)
     }
 }
@@ -2291,12 +2387,13 @@ struct APIBalanceRow: View {
 private struct BankedResetBar: View {
     let snapshot: UsageSnapshot
 
-    private var credits: [ResetCredit] { snapshot.availableResetCredits }
-    private var count: Int { max(snapshot.availableResetCount, credits.count) }
+    let now: Date
+    private var credits: [ResetCredit] { snapshot.activeCredits(at: now) }
+    private var count: Int { snapshot.remainingResetCount(at: now) }
 
     @ViewBuilder
     var body: some View {
-        if let nearest = snapshot.nextBankedResetCredit(), let expiry = nearest.expiresAt {
+        if let nearest = snapshot.nextBankedResetCredit(after: now), let expiry = nearest.expiresAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 content(at: context.date, nearest: nearest, expiry: expiry)
             }

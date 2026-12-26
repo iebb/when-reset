@@ -21,7 +21,7 @@ struct MagpieLinkView: View {
                 .keyboardType(.URL)
 #endif
             SecureField("Gateway key (if required)", text: $key)
-            Text("Use localhost for Magpie on this device, or an HTTPS address and a gateway key with quota access.")
+            Text("Use localhost for Magpie on this device, or an HTTPS address and a gateway key with quota access. The address and key can sync via iCloud Keychain.")
                 .font(.caption).foregroundStyle(.secondary)
             Button(discovering ? "Discovering…" : "Discover accounts") {
                 task = Task { await discover() }

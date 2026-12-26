@@ -165,6 +165,9 @@ struct AccountRefreshFailure: Equatable, Sendable {
                   pushError.workerErrorCode == .providerRequestForbidden {
             title = "ChatGPT blocked the Worker check"
             message = "Your ChatGPT sign-in completed, but ChatGPT rejected the quota check from this Cloudflare Worker. The new sign-in was not activated on the Worker. Try again later, or monitor this account on this device instead."
+        } else if let proxyError = error as? CLIProxyError {
+            title = kind == .authentication ? "Proxy sign-in failed" : "Proxy update failed"
+            message = proxyError.localizedDescription
         } else if kind == .authentication {
             title = "Sign-in failed"
             message = "Your sign-in expired or was revoked. Sign in again to resume updates."
@@ -189,17 +192,18 @@ struct AccountRefreshFailure: Equatable, Sendable {
     }
 
     private static func updateMessage(for error: Error) -> String {
+        if let proxyError = error as? CLIProxyError { return proxyError.localizedDescription }
         if let pushError = error as? PushServerError,
            case .remoteAccountUnavailable = pushError {
             return "This account is no longer available on the self-hosted Worker."
         }
         if httpStatus(for: error) == 429 {
-            return "Updates are temporarily rate-limited. Showing the latest saved usage; When Reset will retry automatically."
+            return "Updates are temporarily rate-limited. Try again later."
         }
         if error is URLError {
-            return "The provider couldn’t be reached. Showing the latest saved usage; When Reset will retry automatically."
+            return "The provider couldn’t be reached. Check your connection and try again."
         }
-        return "The latest usage could not be loaded. Showing the latest saved usage; When Reset will retry automatically."
+        return "The provider could not return the latest usage."
     }
 
     private static func httpStatus(for error: Error) -> Int? {
@@ -214,6 +218,13 @@ struct AccountRefreshFailure: Equatable, Sendable {
     }
 
     static func requiresReauthentication(for error: Error) -> Bool {
+        if let proxyError = error as? CLIProxyError {
+            switch proxyError {
+            case .managementDenied, .accountUnavailable: return true
+            case let .upstream(status): return status == 401 || status == 403
+            default: return false
+            }
+        }
         if let pushError = error as? PushServerError {
             return pushError.workerErrorCode == .providerSessionExpired
         }
@@ -902,6 +913,11 @@ enum DirectChatGPTDuplicateMergePolicy {
     ) -> AccountMonitorSettings {
         var result = canonical
         // A merge must not silently opt a user back into notifications or visible metrics.
+        if let first = canonical.lowQuotaThreshold, let second = duplicate.lowQuotaThreshold {
+            result.lowQuotaThreshold = min(first, second)
+        } else {
+            result.lowQuotaThreshold = nil
+        }
         result.notifyAboutResets = canonical.notifyAboutResets && duplicate.notifyAboutResets
         result.notifyAtScheduledReset = canonical.notifyAtScheduledReset
             && duplicate.notifyAtScheduledReset
@@ -1080,6 +1096,27 @@ final class AppStore {
     private(set) var snapshots: [UUID: UsageSnapshot] = [:]
     private(set) var refreshFailures: [UUID: AccountRefreshFailure] = [:]
     var isRefreshing = false
+    private(set) var refreshingIDs: Set<UUID> = []
+    private var refreshPolicies: [UUID: AutomaticRefreshPolicy] = [:]
+    private(set) var hidesAccountNames = SharedSnapshotStore.hidesAccountNames
+
+    var dashboardSnapshots: [UUID: UsageSnapshot] {
+        Dictionary(uniqueKeysWithValues: accounts.compactMap { account in
+            snapshots[account.id].map { (account.id, $0.filtered(using: settings(for: account))) }
+        })
+    }
+
+    func refreshFromWidget(_ id: UUID) {
+        guard let account = accounts.first(where: { $0.id == id }) else { return }
+        Task { await refresh(account) }
+    }
+
+    func setPrivacy(_ enabled: Bool) {
+        hidesAccountNames = enabled
+        SharedSnapshotStore.hidesAccountNames = enabled
+        publishSnapshots()
+        Task { await updateLiveActivity() }
+    }
     var errorMessage: String?
     var deviceLink: DeviceLinkPresentation?
     var claudeLink: ClaudeOAuthLink?
@@ -1094,6 +1131,16 @@ final class AppStore {
     private(set) var hasLiveActivity = false
     private(set) var pushServerStatus = PushServerStatus.disabled
     private(set) var usageHistory: [UsageHistoryPoint] = []
+
+    func forecast(for window: UsageWindow, in snapshot: UsageSnapshot, at now: Date) -> QuotaForecast? {
+        guard refreshFailures[snapshot.accountID] == nil, !snapshot.isStale(at: now),
+              window.resetsAt > now, window.remainingPercent > 0 else { return nil }
+        // History is chronological. Skip older months when rendering each quota card.
+        let cutoff = snapshot.fetchedAt.addingTimeInterval(-QuotaForecast.lookback)
+        let recent = usageHistory.reversed().prefix { $0.recordedAt >= cutoff }
+        return QuotaForecast.estimate(window: window, snapshot: snapshot, history: recent, now: now)
+    }
+
     private(set) var historyStorageError: String?
 
     private let accountsKey = "accounts.v1"
@@ -1109,6 +1156,8 @@ final class AppStore {
     private let warpProvider = WarpProvider()
     private let antigravityProvider = AntigravityProvider()
     private let compatibleAPIProvider = CompatibleAPIProvider()
+    private let cliProxyAPIProvider = CLIProxyAPIProvider()
+    private let accountRefreshCoordinator = AccountRefreshCoordinator()
     private let openAIAPIProvider = OpenAIAPIProvider()
     private let anthropicAPIProvider = AnthropicAPIProvider()
     private let newAPIProvider = NewAPIProvider()
@@ -1638,7 +1687,7 @@ final class AppStore {
                         isServerMonitoringEnabled(for: $0)
                     } ?? false
                 )
-            let account = try saveLinkedAccount(identity, providerID: source.providerID)
+            let account = try await saveLinkedAccount(identity, providerID: source.providerID)
             let refreshed = await refresh(account, source: .accountLink)
             return requiresWorkerReplacement ? refreshed : true
         } catch is CancellationError {
@@ -1962,7 +2011,7 @@ final class AppStore {
                 deviceLink = .init(providerID: .githubCopilot, verificationURL: link.verificationURL,
                                    userCode: link.userCode, expiresAt: link.expiresAt)
             case .claude, .zai, .miniMax, .synthetic, .ollamaCloud, .warp,
-                 .antigravity, .compatibleAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
+                 .antigravity, .compatibleAPI, .cliProxyAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
                  .openRouter, .fireworksAI, .deepSeek, .poe:
                 throw ProviderError.server(400, "This provider does not use device linking.")
             }
@@ -1996,7 +2045,7 @@ final class AppStore {
                 guard let copilotLink else { throw ProviderError.invalidResponse }
                 identity = try await copilotProvider.finishLink(copilotLink)
             case .claude, .zai, .miniMax, .synthetic, .ollamaCloud, .warp,
-                 .antigravity, .compatibleAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
+                 .antigravity, .compatibleAPI, .cliProxyAPI, .magpie, .openAIAPI, .anthropicAPI, .newAPI,
                  .openRouter, .fireworksAI, .deepSeek, .poe:
                 throw ProviderError.invalidResponse
             }
@@ -2015,7 +2064,7 @@ final class AppStore {
                 accountLinkProgress = .idle
                 return true
             }
-            let account = try saveLinkedAccount(identity, providerID: deviceLink.providerID,
+            let account = try await saveLinkedAccount(identity, providerID: deviceLink.providerID,
                                                 replacing: relinkingAccount)
             await clearHistoryIfIdentityChanged(from: relinkingAccount, to: account)
             let requiresWorkerReplacement = isServerMonitoringEnabled(for: account)
@@ -2157,7 +2206,7 @@ final class AppStore {
                 self.claudeLink = nil; isLinking = false
                 return true
             }
-            let account = try saveLinkedAccount(identity, providerID: .claude, replacing: relinkingAccount)
+            let account = try await saveLinkedAccount(identity, providerID: .claude, replacing: relinkingAccount)
             await clearHistoryIfIdentityChanged(from: relinkingAccount, to: account)
             self.claudeLink = nil; isLinking = false
             return await finishAccountLinkRefresh(account)
@@ -2181,7 +2230,7 @@ final class AppStore {
                 isLinking = false
                 return true
             }
-            let account = try saveLinkedAccount(identity, providerID: .zai, replacing: relinkingAccount)
+            let account = try await saveLinkedAccount(identity, providerID: .zai, replacing: relinkingAccount)
             await clearHistoryIfIdentityChanged(from: relinkingAccount, to: account)
             isLinking = false
             return await finishAccountLinkRefresh(account)
@@ -2206,7 +2255,7 @@ final class AppStore {
                 isLinking = false
                 return true
             }
-            let account = try saveLinkedAccount(identity, providerID: .miniMax, replacing: relinkingAccount)
+            let account = try await saveLinkedAccount(identity, providerID: .miniMax, replacing: relinkingAccount)
             await clearHistoryIfIdentityChanged(from: relinkingAccount, to: account)
             isLinking = false
             return await finishAccountLinkRefresh(account)
@@ -2266,7 +2315,7 @@ final class AppStore {
                 antigravityLink,
                 callback: callback
             )
-            let account = try saveLinkedAccount(
+            let account = try await saveLinkedAccount(
                 identity,
                 providerID: .antigravity,
                 replacing: relinkingAccount
@@ -2287,6 +2336,14 @@ final class AppStore {
                           replacing account: MonitoredAccount?) async -> Bool {
         await addLinkedIdentity(providerID: .magpie, replacing: account) {
             try MagpieProvider.identity(endpoint: endpoint, key: key, card: card)
+        }
+    }
+
+    @discardableResult
+    func addCLIProxyAccount(endpoint: String, key: String, selected: CLIProxyAccount,
+                            replacing account: MonitoredAccount? = nil) async -> Bool {
+        await addLinkedIdentity(providerID: .cliProxyAPI, replacing: account) {
+            try await self.cliProxyAPIProvider.link(endpoint: endpoint, key: key, selected: selected)
         }
     }
 
@@ -2400,6 +2457,7 @@ final class AppStore {
         errorMessage = nil
         do {
             let identity = try await link()
+            try Task.checkCancellation()
             if let relinkingAccount, relinkingAccount.isRemoteOnly {
                 try await replaceRemoteWorkerCredential(
                     for: relinkingAccount,
@@ -2409,7 +2467,7 @@ final class AppStore {
                 isLinking = false
                 return true
             }
-            let account = try saveLinkedAccount(
+            let account = try await saveLinkedAccount(
                 identity,
                 providerID: providerID,
                 replacing: relinkingAccount
@@ -2418,7 +2476,7 @@ final class AppStore {
             isLinking = false
             return await finishAccountLinkRefresh(account)
         } catch {
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled { errorMessage = error.localizedDescription }
             isLinking = false
             return false
         }
@@ -2447,29 +2505,38 @@ final class AppStore {
         accountLinkProgress = .idle
     }
 
+    func refreshDueAccounts(onActivation: Bool, now: Date = .now) async {
+        guard hasStarted, !isStarting, !isRefreshing, refreshSettings.smartRefresh else { return }
+        let due = accounts.filter { account in
+            guard !account.isDemo, refreshFailures[account.id]?.requiresRelink != true else { return false }
+            let policy = refreshPolicies[account.id] ?? .init()
+            return policy.due(snapshot: snapshots[account.id], now: now, onActivation: onActivation)
+        }
+        if !due.isEmpty { _ = await refreshBatch(due, source: .background) }
+    }
+
     @discardableResult
     func refreshAll(source: UsageRefreshSource = .manual) async -> Bool {
+        let selected = accounts.filter { account in
+            guard source == .background, refreshSettings.smartRefresh,
+                  let policy = refreshPolicies[account.id], policy.failures > 0 else { return true }
+            return Date.now >= policy.nextAttempt
+        }
+        return await refreshBatch(selected, source: source)
+    }
+
+    private func refreshBatch(_ selected: [MonitoredAccount], source: UsageRefreshSource) async -> Bool {
         guard !isRefreshing else { return false }
         await waitForPushServerTransition()
-        isRefreshing = true; errorMessage = nil
+        guard !isRefreshing, !Task.isCancelled else { return false }
+        isRefreshing = true
+        if source.presentsFetchFailureAlerts { errorMessage = nil }
         defer { isRefreshing = false }
         if source == .manual, hasAnyEnabledNotification {
             await UsageNotificationService.prepareProvisionalAuthorization()
         }
-        let refreshAccounts = accounts
-        let tasks = refreshAccounts.map { account in
-            Task { @MainActor in
-                await self.refresh(account, source: source, publishChanges: false)
-            }
-        }
-        let succeeded = await withTaskCancellationHandler {
-            var allSucceeded = true
-            for task in tasks {
-                if !(await task.value) { allSucceeded = false }
-            }
-            return allSucceeded
-        } onCancel: {
-            for task in tasks { task.cancel() }
+        let succeeded = await AccountRefreshBatch.run(selected) { account in
+            await self.refresh(account, source: source, publishChanges: false)
         }
         guard !Task.isCancelled else { return false }
         await deliverPendingUsageNotifications()
@@ -2484,6 +2551,31 @@ final class AppStore {
     func refresh(_ account: MonitoredAccount,
                  source: UsageRefreshSource = .manual,
                  publishChanges: Bool = true) async -> Bool {
+        let result = await accountRefreshCoordinator.run(for: account.id, forceNew: source == .accountLink) {
+            self.refreshingIDs.insert(account.id)
+            defer { self.refreshingIDs.remove(account.id) }
+            let success = await self.performRefresh(account, source: source)
+            if !Task.isCancelled, self.accounts.contains(where: { $0.id == account.id }) {
+                let now = Date.now
+                let current = self.snapshots[account.id]
+                let confirmed = success && self.refreshFailures[account.id] == nil
+                    && current?.needsConfirmation(at: now) == false
+                self.refreshPolicies[account.id, default: .init()].record(success: confirmed, now: now)
+            }
+            return success
+        }
+        if publishChanges, !Task.isCancelled {
+            await deliverPendingUsageNotifications()
+            publishSnapshots()
+            await reconcileScheduledResetNotifications()
+            await updateLiveActivity()
+            await reconcileLiveActivity()
+        }
+        return result
+    }
+
+    private func performRefresh(_ account: MonitoredAccount, source: UsageRefreshSource) async -> Bool {
+        guard !Task.isCancelled, accounts.contains(where: { $0.id == account.id }) else { return false }
         switch AccountRefreshRoute(
             isDemo: account.isDemo,
             serverMonitoringEnabled: isServerMonitoringEnabled(for: account),
@@ -2499,16 +2591,11 @@ final class AppStore {
                 snapshot,
                 for: account,
                 source: source,
-                deliverNotifications: publishChanges
+                deliverNotifications: false
             )
+            guard !Task.isCancelled, accounts.contains(where: { $0.id == account.id }) else { return false }
             snapshots[account.id] = snapshot
             refreshFailures.removeValue(forKey: account.id)
-            if publishChanges {
-                publishSnapshots()
-                await reconcileScheduledResetNotifications()
-                await updateLiveActivity()
-                await reconcileLiveActivity()
-            }
             return true
         case .server:
             // The Worker is the sole provider poller for an opted-in account. Periodic foreground,
@@ -2524,7 +2611,7 @@ final class AppStore {
             }
             return await syncServerAccount(
                 account,
-                publishChanges: publishChanges,
+                publishChanges: false,
                 presentErrors: source.presentsFetchFailureAlerts
             )
         case .provider:
@@ -2616,6 +2703,8 @@ final class AppStore {
                     account: effectiveAccount,
                     credentials: credentials
                 )
+            case .cliProxyAPI:
+                snapshot = try await cliProxyAPIProvider.fetchUsage(account: effectiveAccount, credentials: credentials)
             case .magpie:
                 snapshot = try await MagpieProvider().fetchUsage(account: effectiveAccount, credentials: credentials)
             case .compatibleAPI:
@@ -2665,8 +2754,9 @@ final class AppStore {
                 snapshot,
                 for: effectiveAccount,
                 source: source,
-                deliverNotifications: publishChanges
+                deliverNotifications: false
             )
+            guard !Task.isCancelled, accounts.contains(where: { $0.id == account.id }) else { return false }
             snapshots[account.id] = snapshot
             refreshFailures.removeValue(forKey: account.id)
             var workerCredentialReplacementSucceeded = true
@@ -2681,28 +2771,25 @@ final class AppStore {
                 snapshot,
                 for: effectiveAccount
             )
-            if publishChanges {
-                publishSnapshots()
-                await reconcileScheduledResetNotifications()
-                await updateLiveActivity()
-                await reconcileLiveActivity()
-            }
             return workerCredentialReplacementSucceeded
         } catch is CancellationError {
             return false
         } catch {
-            guard accounts.contains(where: { $0.id == account.id }) else { return false }
+            guard !Task.isCancelled, accounts.contains(where: { $0.id == account.id }) else { return false }
             // Keep the most recent snapshot in memory and in SharedSnapshotStore.
             // The account-scoped failure lets the UI label that data as cached.
-            if source.presentsFetchFailureAlerts {
-                refreshFailures[account.id] = AccountRefreshFailure(error: error)
-            }
+            refreshFailures[account.id] = AccountRefreshFailure(error: error)
             return false
         }
     }
 
     private func saveLinkedAccount(_ identity: LinkedIdentity, providerID: ProviderID,
-                                   replacing relinkingAccount: MonitoredAccount? = nil) throws -> MonitoredAccount {
+                                   replacing relinkingAccount: MonitoredAccount? = nil) async throws -> MonitoredAccount {
+        let existingID = relinkingAccount?.id ?? accounts.first {
+            $0.providerID == providerID && $0.workspaceID == identity.workspaceID
+        }?.id
+        if let existingID { await accountRefreshCoordinator.wait(for: existingID) }
+        try Task.checkCancellation()
         if let relinkingAccount {
             guard relinkingAccount.providerID == providerID,
                   let index = accounts.firstIndex(where: { $0.id == relinkingAccount.id }) else {
@@ -2765,6 +2852,8 @@ final class AppStore {
     }
 
     func remove(_ account: MonitoredAccount) {
+        accountRefreshCoordinator.cancel(for: account.id)
+        refreshPolicies.removeValue(forKey: account.id)
         let accountSettings = settings(for: account)
         let currentPushSettings = pushServerSettings
         let serverURL = (try? currentPushSettings.resolvedServerURL())?.absoluteString
@@ -2917,7 +3006,7 @@ final class AppStore {
         let state = activityState()
         do {
             _ = try Activity.request(attributes: attributes,
-                                     content: ActivityContent(state: state, staleDate: nil))
+                                     content: ActivityContent(state: state, staleDate: state.targets.map(\.expiresAt).min()))
             hasLiveActivity = true
             setLiveActivityStartedAt(.now)
         } catch {
@@ -2965,7 +3054,7 @@ final class AppStore {
     }
 
     func canConfigureDeviceUsageUpload(for account: MonitoredAccount) -> Bool {
-        guard account.providerID != .magpie,
+        guard account.providerID != .cliProxyAPI, account.providerID != .magpie,
               !account.isDemo,
               !account.isRemoteOnly,
               !account.usesWorkerAsCredentialAuthority,
@@ -3245,6 +3334,17 @@ final class AppStore {
     }
 
     func setSettings(_ proposedSettings: AccountMonitorSettings, for account: MonitoredAccount) {
+        let priorThreshold = settings(for: account).lowQuotaThreshold
+        if !account.isDemo, proposedSettings.lowQuotaThreshold != priorThreshold {
+            Task {
+                if proposedSettings.lowQuotaThreshold != nil, priorThreshold == nil {
+                    await UsageNotificationService.requestProminentAuthorization()
+                }
+                if proposedSettings.lowQuotaThreshold == nil {
+                    try? await historyStore.discardPendingNotifications(accountID: account.id, lowQuotaOnly: true)
+                }
+            }
+        }
         if account.isRemoteOnly {
             var settings = proposedSettings
             let existingSettings = self.settings(for: account)
@@ -3375,7 +3475,7 @@ final class AppStore {
                     await UsageNotificationService.requestProminentAuthorization()
                 } else {
                     do {
-                        try await historyStore.discardPendingNotifications(accountID: account.id)
+                        try await historyStore.discardPendingNotifications(accountID: account.id, lowQuotaOnly: false)
                         historyStorageError = nil
                     } catch {
                         historyStorageError = error.localizedDescription
@@ -4042,11 +4142,11 @@ final class AppStore {
         var date: Date
         var fetchedAt: Date
 
-        func target(showRemainingPercentage: Bool) -> UsageActivityTarget {
+        func target(showRemainingPercentage: Bool, hideNames: Bool) -> UsageActivityTarget {
             UsageActivityTarget(
                 id: "\(account.id.uuidString):\(metricID)", kind: kind,
-                accountName: account.resolvedDisplayName, accountSymbolName: account.customSymbolName,
-                providerID: account.providerID, title: title,
+                accountName: hideNames ? account.providerID.displayName : account.resolvedDisplayName,
+                accountSymbolName: account.customSymbolName, providerID: account.providerID, title: title,
                 remainingPercent: showRemainingPercentage ? remainingPercent : nil,
                 progressFraction: progressFraction, resetCount: resetCount,
                 isPinned: isPinned, expiresAt: date
@@ -4086,7 +4186,7 @@ final class AppStore {
                     metricID: AccountMonitorSettings.bankedResetMetricID,
                     title: "Banked resets", remainingPercent: nil,
                     progressFraction: credit.remainingLifetimeFraction(at: date),
-                    resetCount: snapshot.availableResetCount,
+                    resetCount: snapshot.remainingResetCount(at: date),
                     isPinned: accountSettings.isBankedResetPinnedInLiveActivity,
                     date: expiry, fetchedAt: snapshot.fetchedAt
                 ))
@@ -4109,7 +4209,7 @@ final class AppStore {
         case .disabled: []
         }
         return .init(
-            targets: events.map { $0.target(showRemainingPercentage: liveActivitySettings.showRemainingPercentage) },
+            targets: events.map { $0.target(showRemainingPercentage: liveActivitySettings.showRemainingPercentage, hideNames: hidesAccountNames) },
             updatedAt: events.map(\.fetchedAt).max() ?? snapshots.values.map(\.fetchedAt).max() ?? .now
         )
     }
@@ -4121,11 +4221,11 @@ final class AppStore {
         let activities = Activity<UsageActivityAttributes>.activities
         let legacyActivities = activities.filter { $0.attributes.accountID != Self.globalActivityID }
         for activity in legacyActivities {
-            await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
+            await activity.end(ActivityContent(state: state, staleDate: state.targets.map(\.expiresAt).min()), dismissalPolicy: .immediate)
         }
         let globalActivities = Self.runningGlobalActivities
         for activity in globalActivities {
-            await activity.update(ActivityContent(state: state, staleDate: nil))
+            await activity.update(ActivityContent(state: state, staleDate: state.targets.map(\.expiresAt).min()))
         }
         hasLiveActivity = !globalActivities.isEmpty
         if hasLiveActivity, liveActivityStartedAt == nil {
@@ -4735,7 +4835,7 @@ final class AppStore {
         accounts.contains { account in
             guard !account.isDemo else { return false }
             let accountSettings = settings(for: account)
-            return accountSettings.notifyAboutResets
+            return accountSettings.notifyAboutResets || accountSettings.lowQuotaThreshold != nil
                 || (notificationSettings.notifyAtScheduledReset
                     && accountSettings.notifyAtScheduledReset)
         }
@@ -5279,9 +5379,15 @@ final class AppStore {
     private func deliverUsageNotifications(_ events: [UsageNotificationEvent]) async {
         let deliverable = events.filter { event in
             guard let account = accounts.first(where: { $0.id == event.accountID }) else { return false }
-            return !account.isDemo
-                && settings(for: account).notifyAboutResets
-                && notificationSettings.allows(event.kind)
+            guard !account.isDemo else { return false }
+            let preferences = settings(for: account)
+            if event.kind == .lowQuota {
+                guard let threshold = preferences.lowQuotaThreshold, threshold == event.threshold,
+                      let metricID = event.metricID else { return false }
+                return !preferences.hiddenMetricIDs.contains(metricID)
+                    && (event.validUntil ?? .distantPast) > .now
+            }
+            return preferences.notifyAboutResets && notificationSettings.allows(event.kind)
         }
         let deliverableIDs = Set(deliverable.map(\.id))
         let suppressed = Set(events.map(\.id)).subtracting(deliverableIDs)

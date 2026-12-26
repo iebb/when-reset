@@ -67,7 +67,7 @@ struct ProviderIcon: View {
         case .claude: .clear
         case .grok: .black
         case .kimi, .zai, .miniMax, .synthetic, .ollamaCloud, .warp, .antigravity,
-             .compatibleAPI, .magpie, .anthropicAPI, .newAPI, .openRouter, .fireworksAI,
+             .compatibleAPI, .cliProxyAPI, .magpie, .anthropicAPI, .newAPI, .openRouter, .fireworksAI,
              .deepSeek, .poe: .clear
         case .githubCopilot: .secondary.opacity(0.12)
         }
@@ -85,7 +85,7 @@ struct ProviderIcon: View {
         case .ollamaCloud: .primary
         case .warp: .purple
         case .antigravity: .blue
-        case .compatibleAPI, .magpie: .secondary
+        case .compatibleAPI, .cliProxyAPI, .magpie: .secondary
         case .newAPI: .green
         case .openRouter: .purple
         case .fireworksAI: .orange
@@ -100,7 +100,7 @@ struct ProviderIcon: View {
         case .githubCopilot: 0.18
         case .claude, .anthropicAPI, .kimi, .zai, .grok: 0
         case .miniMax: 0.13
-        case .synthetic, .ollamaCloud, .warp, .antigravity, .compatibleAPI, .magpie, .newAPI,
+        case .synthetic, .ollamaCloud, .warp, .antigravity, .compatibleAPI, .cliProxyAPI, .magpie, .newAPI,
              .openRouter, .fireworksAI, .deepSeek, .poe: 0.2
         }
     }

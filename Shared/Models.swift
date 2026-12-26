@@ -13,6 +13,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
     case warp = "warp"
     case antigravity = "antigravity"
     case compatibleAPI = "compatible_api"
+    case cliProxyAPI = "cliproxy_api"
     case magpie
     case openAIAPI = "openai_api"
     case anthropicAPI = "anthropic_api"
@@ -36,6 +37,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .warp: "Warp"
         case .antigravity: "Antigravity"
         case .compatibleAPI: "Compatible API"
+        case .cliProxyAPI: "CLIProxyAPI"
         case .magpie: "Magpie"
         case .openAIAPI: "OpenAI API"
         case .anthropicAPI: "Anthropic API"
@@ -49,10 +51,10 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
 
     var supportsBankedResets: Bool { self == .chatGPT || self == .magpie }
 
-    /// Browser sessions, experimental OAuth credentials, and user-selected URLs remain on-device.
+    /// These credentials can sync via iCloud Keychain even when Worker polling is unavailable.
     var supportsOffDeviceMonitoring: Bool {
         switch self {
-        case .githubCopilot, .ollamaCloud, .antigravity, .compatibleAPI, .magpie, .newAPI:
+        case .githubCopilot, .ollamaCloud, .antigravity, .compatibleAPI, .cliProxyAPI, .magpie, .newAPI:
             false
         default:
             true
@@ -97,6 +99,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .warp: "Monthly request credits"
         case .antigravity: "Gemini, Claude, and GPT quota pools"
         case .compatibleAPI: "Reset windows from a compatible endpoint"
+        case .cliProxyAPI: "Codex, Claude, and Antigravity proxy quotas"
         case .magpie: "Account quotas from your Magpie gateway"
         case .openAIAPI: "Organization API spend and budget balance"
         case .anthropicAPI: "Organization API spend and budget balance"
@@ -119,7 +122,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .miniMax: "MiniMaxLogo"
         case .openAIAPI: "ChatGPTLogo"
         case .anthropicAPI: "ClaudeLogo"
-        case .synthetic, .ollamaCloud, .warp, .antigravity, .compatibleAPI, .magpie, .newAPI,
+        case .synthetic, .ollamaCloud, .warp, .antigravity, .compatibleAPI, .cliProxyAPI, .magpie, .newAPI,
              .openRouter, .fireworksAI, .deepSeek, .poe: nil
         }
     }
@@ -137,6 +140,7 @@ enum ProviderID: String, Codable, CaseIterable, Sendable {
         case .warp: "terminal.fill"
         case .antigravity: "sparkles"
         case .compatibleAPI: "network"
+        case .cliProxyAPI: "server.rack"
         case .magpie: "bird.fill"
         case .openAIAPI: "dollarsign.gauge.chart.lefthalf.righthalf"
         case .anthropicAPI: "dollarsign.gauge.chart.lefthalf.righthalf"
@@ -259,6 +263,7 @@ struct LiveActivityQuotaRule: Codable, Hashable, Sendable {
 struct AccountMonitorSettings: Codable, Hashable, Sendable {
     static let bankedResetMetricID = "banked-resets"
 
+    var lowQuotaThreshold: Int? = nil
     var notifyAboutResets = true
     var notifyAtScheduledReset = true
     var showBankedResets = true
@@ -286,6 +291,7 @@ struct AccountMonitorSettings: Codable, Hashable, Sendable {
     var deviceUsageLastError: String?
 
     init(notifyAboutResets: Bool = true, notifyAtScheduledReset: Bool = true,
+         lowQuotaThreshold: Int? = nil,
          showBankedResets: Bool = true, hiddenMetricIDs: Set<String> = [],
          showBankedResetsInLiveActivity: Bool = true, hiddenLiveActivityMetricIDs: Set<String> = [],
          pinnedLiveActivityMetricIDs: Set<String> = [],
@@ -304,6 +310,7 @@ struct AccountMonitorSettings: Codable, Hashable, Sendable {
          deviceUsageNextSequence: Int64 = 1,
          deviceUsageLastUploadedAt: Date? = nil,
          deviceUsageLastError: String? = nil) {
+        self.lowQuotaThreshold = lowQuotaThreshold.map { min(100, max(1, $0)) }
         self.notifyAboutResets = notifyAboutResets
         self.notifyAtScheduledReset = notifyAtScheduledReset
         self.showBankedResets = showBankedResets
@@ -330,6 +337,8 @@ struct AccountMonitorSettings: Codable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        lowQuotaThreshold = try values.decodeIfPresent(Int.self, forKey: .lowQuotaThreshold)
+            .map { min(100, max(1, $0)) }
         notifyAboutResets = try values.decodeIfPresent(Bool.self, forKey: .notifyAboutResets) ?? true
         notifyAtScheduledReset = try values.decodeIfPresent(
             Bool.self,
@@ -421,7 +430,7 @@ struct AccountMonitorSettings: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case notifyAboutResets, notifyAtScheduledReset
+        case notifyAboutResets, notifyAtScheduledReset, lowQuotaThreshold
         case showBankedResets, hiddenMetricIDs, showBankedResetsInLiveActivity, hiddenLiveActivityMetricIDs
         case pinnedLiveActivityMetricIDs
         case defaultLiveActivityRule, liveActivityQuotaRules, bankedResetLiveActivityRule
@@ -479,7 +488,7 @@ struct GlobalNotificationSettings: Codable, Hashable, Sendable {
         switch eventKind {
         case .probableEarlyReset, .probableEarlyWeeklyReset:
             notifyAboutUnexpectedResets
-        case .quotaReset, .newBankedReset:
+        case .quotaReset, .newBankedReset, .lowQuota:
             true
         }
     }
@@ -621,6 +630,7 @@ enum RefreshInterval: Int, Codable, CaseIterable, Hashable, Sendable {
 }
 
 struct GlobalRefreshSettings: Codable, Hashable, Sendable {
+    var smartRefresh = true
     var inAppInterval: RefreshInterval = .off
     var backgroundInterval: RefreshInterval = .fifteenMinutes
 
@@ -632,6 +642,7 @@ struct GlobalRefreshSettings: Codable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        smartRefresh = try values.decodeIfPresent(Bool.self, forKey: .smartRefresh) ?? true
         inAppInterval = try values.decodeIfPresent(
             RefreshInterval.self,
             forKey: .inAppInterval
@@ -650,11 +661,12 @@ struct UsageWindow: Codable, Hashable, Sendable {
     var windowMinutes: Int?
     var kind: UsageWindowKind? = nil
     var identifier: String? = nil
+    var quotaPool: String? = nil
 
     var remainingPercent: Double { max(0, min(100, 100 - usedPercent)) }
 
     var displayTitle: String {
-        if kind == .additional { return title }
+        if kind == .additional || quotaPool != nil { return title }
         return switch windowMinutes {
         case 300: "5h limit"
         case 10_080: "Weekly limit"

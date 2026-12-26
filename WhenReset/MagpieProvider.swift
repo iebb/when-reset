@@ -45,7 +45,7 @@ struct MagpieCard: Identifiable, Sendable {
             return UsageWindow(title: [pool, lane, name].compactMap { $0 }.joined(separator: " · "),
                                usedPercent: min(100, max(0, percent)), resetsAt: reset,
                                windowMinutes: kind == .fiveHour ? 300 : kind == .weekly ? 10_080 : nil,
-                               kind: kind, identifier: identifier)
+                               kind: kind, identifier: identifier, quotaPool: pool ?? lane)
         }
         let resets = Parse.dictionary(raw["resets"]) ?? [:]
         var cards = Parse.dictionaries(resets["each"]).enumerated().map { index, credit in

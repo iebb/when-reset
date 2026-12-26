@@ -1,0 +1,20 @@
+purpose:
+  stands_in_for: CLIProxyAPI management and quota responses for Codex, Claude and Antigravity
+  unblocks: Local integration tests using URLSession and synthetic accounts
+assumptions:
+  - id: fixture-quota-reads
+    status: supported
+    claim: The iOS client can discover and refresh all three accounts through the simulated path prefix.
+    reason: The local fixture validates routing and provider requests. Real provider permissions and response formats remain unverified.
+    verification: >-
+      In ios-dec13, testProxyOverRealHTTPAgainstLocalSimulation passed in four runs.
+      Each run logged one successful discovery and six successful quota requests.
+      The client also rejected the 401, 403, 404, HTML, redirect and oversized fixtures.
+      The log showed no request to the redirect destination.
+    source: WhenResetTests/QuotaImprovementsTests.swift, postman/mocks/cliproxyapi/default.js and the earlier observations in cliproxyapi.context.md
+    updated_at: "2026-12-13"
+fingerprints:
+  - id: ios-dec13
+    date: "2026-12-13"
+    commit: "cfe3f2fed49e1ae2f40d0d3f853e311cc29f0c3c (working tree with local changes)"
+    cli: "1.75.0"

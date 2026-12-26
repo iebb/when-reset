@@ -42,10 +42,7 @@ enum MacUsagePresentation {
         in snapshot: UsageSnapshot,
         after date: Date = .now
     ) -> Int {
-        let activeCreditCount = snapshot.availableResetCredits.filter { credit in
-            credit.expiresAt.map { $0 > date } ?? true
-        }.count
-        return max(0, max(snapshot.availableResetCount, activeCreditCount))
+        snapshot.remainingResetCount(at: date)
     }
 }
 

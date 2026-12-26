@@ -14,6 +14,7 @@ struct AccountCredentials: Codable, Equatable, Sendable {
     var oauthClientSecret: String? = nil
     var monthlyBudget: Double? = nil
     var currencyCode: String? = nil
+    var proxyAccount: CLIProxyAccount? = nil
     var magpieCardID: String? = nil
 }
 

@@ -1,0 +1,6 @@
+simulation: cliproxyapi-quotas
+routing: path
+mocks:
+  - name: CLIProxyAPI
+    routeKey: cliproxy
+    path: postman/mocks/cliproxyapi/config.yaml

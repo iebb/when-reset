@@ -117,15 +117,18 @@ private final class MacAppRuntime {
                 if keychainSyncPolicy.shouldRefresh(at: now, interval: .fiveMinutes) {
                     await store.synchronizeAccountsFromICloudKeychain()
                 }
-                if let latestFetch = store.snapshots.values.map(\.fetchedAt).max(),
-                   latestFetch <= now {
-                    refreshPolicy.recordRefresh(at: latestFetch)
+                // One account's smart or manual refresh must not postpone the others.
+                if let commonFetch = store.accounts.map({ store.snapshots[$0.id]?.fetchedAt ?? .distantPast }).min(),
+                   commonFetch <= now {
+                    refreshPolicy.recordRefresh(at: commonFetch)
                 }
                 if refreshPolicy.shouldRefresh(
                     at: now,
                     interval: store.refreshSettings.inAppInterval
                 ) {
                     _ = await store.refreshAll(source: .background)
+                } else if NSApp.isActive {
+                    await store.refreshDueAccounts(onActivation: false, now: now)
                 }
             }
         }
@@ -182,6 +185,11 @@ struct WhenResetApp: App {
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
                     await store.synchronizeAccountsFromICloudKeychain()
+                    await store.refreshDueAccounts(onActivation: true)
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                        await store.refreshDueAccounts(onActivation: false)
+                    }
                 }
                 .task(id: ForegroundRefreshTaskID(
                     isActive: scenePhase == .active,
@@ -211,6 +219,7 @@ struct WhenResetApp: App {
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
                     await store.synchronizeAccountsFromICloudKeychain()
+                    await store.refreshDueAccounts(onActivation: true)
                 }
         }
         .defaultSize(width: 980, height: 680)

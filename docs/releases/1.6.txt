@@ -1,0 +1,7 @@
+Compare available quota across accounts and model pools. See upcoming resets and credit expirations in one timeline.
+
+Get an estimate of when your quota will run out and set a low-quota alert for each account.
+
+Open or refresh an account from its widget. You can also hide account names on widgets, Live Activities and the Mac menu bar.
+
+Connect accounts through Magpie and CLIProxyAPI. Smart refresh checks overdue limits and retries failed updates automatically.

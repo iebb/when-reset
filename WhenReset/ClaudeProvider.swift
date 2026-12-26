@@ -169,7 +169,15 @@ struct ClaudeProvider {
             secondary: window(root["seven_day"], title: "Weekly limit", minutes: 10_080),
             availableResetCount: 0,
             resetCredits: [],
-            fetchedAt: .now
+            fetchedAt: .now,
+            extraWindows: root.keys.sorted().filter { $0.hasPrefix("seven_day_") }.compactMap { key in
+                let pool = String(key.dropFirst("seven_day_".count)).replacingOccurrences(of: "_", with: " ").capitalized
+                guard var limit = window(root[key], title: "\(pool) weekly", minutes: 10_080) else { return nil }
+                limit.kind = .additional
+                limit.identifier = "claude:\(key)"
+                limit.quotaPool = pool
+                return limit
+            }
         )
     }
 

@@ -2,6 +2,10 @@ import Foundation
 
 enum SharedSnapshotStore {
     static let suiteName = "group.ad.neko.when"
+    static var hidesAccountNames: Bool {
+        get { UserDefaults(suiteName: suiteName)?.bool(forKey: "hideAccountNames") ?? false }
+        set { UserDefaults(suiteName: suiteName)?.set(newValue, forKey: "hideAccountNames") }
+    }
     private static let snapshotsKey = "usageSnapshots.v1"
 
     static func load() -> [UsageSnapshot] {
@@ -175,6 +179,7 @@ struct UsageNotificationEvent: Codable, Hashable, Identifiable, Sendable {
         case probableEarlyReset
         case probableEarlyWeeklyReset
         case newBankedReset
+        case lowQuota
     }
 
     var id: String
@@ -184,6 +189,9 @@ struct UsageNotificationEvent: Codable, Hashable, Identifiable, Sendable {
     var body: String
     var createdAt: Date
     fileprivate var deduplicationKey: String
+    var metricID: String?
+    var validUntil: Date?
+    var threshold: Int?
 }
 
 struct UsageHistoryLoadResult: Sendable {
@@ -228,6 +236,7 @@ private struct UsageAlertDetectorState: Codable, Hashable, Sendable {
     var availableCredits: [String: BankedCreditObservation]
     var seenCredits: [String: SeenBankedCredit]
     var lastAvailableResetCount: Int?
+    var lowQuotaCycles: [String: Date] = [:]
     var pendingWeeklyRecovery: PendingWeeklyRecovery?
     var pendingCreditConsumption: PendingCreditConsumption?
 
@@ -285,6 +294,7 @@ private struct UsageAlertDetectorState: Codable, Hashable, Sendable {
             [String: SeenBankedCredit].self,
             forKey: .seenCredits
         ) ?? [:]
+        lowQuotaCycles = try values.decodeIfPresent([String: Date].self, forKey: .lowQuotaCycles) ?? [:]
         lastAvailableResetCount = try values.decodeIfPresent(Int.self,
                                                              forKey: .lastAvailableResetCount)
         pendingWeeklyRecovery = try values.decodeIfPresent(
@@ -299,7 +309,7 @@ private struct UsageAlertDetectorState: Codable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case sourceIdentity, lastObservedAt, metricObservations, weeklyObservation
-        case creditBaselineEstablished, availableCredits, seenCredits, lastAvailableResetCount
+        case creditBaselineEstablished, availableCredits, seenCredits, lastAvailableResetCount, lowQuotaCycles
         case pendingWeeklyRecovery, pendingCreditConsumption
     }
 }
@@ -436,6 +446,7 @@ actor UsageHistoryStore {
         }
 
         if !account.isDemo {
+            let lastCheck = archive.detectorStates[account.id]?.lastObservedAt
             updateResetDetector(
                 snapshot: snapshot,
                 account: account,
@@ -443,6 +454,10 @@ actor UsageHistoryStore {
                 notificationsEnabled: notificationsEnabled,
                 archive: &archive
             )
+            if snapshot.fetchedAt > (lastCheck ?? .distantPast), !snapshot.isStale(at: now) {
+                detectLowQuota(snapshot: snapshot.filtered(using: accountSettings), account: account,
+                               threshold: accountSettings.lowQuotaThreshold, now: now, archive: &archive)
+            }
         }
 
         try persist(archive)
@@ -463,9 +478,9 @@ actor UsageHistoryStore {
         cachedArchive = archive
     }
 
-    func discardPendingNotifications(accountID: UUID, now: Date = .now) throws {
+    func discardPendingNotifications(accountID: UUID, lowQuotaOnly: Bool? = nil, now: Date = .now) throws {
         let ids = Set(try loadedArchive().pendingNotifications
-            .filter { $0.accountID == accountID }
+            .filter { $0.accountID == accountID && (lowQuotaOnly == nil || ($0.kind == .lowQuota) == lowQuotaOnly) }
             .map(\.id))
         try markNotificationsDelivered(ids, now: now)
     }
@@ -544,6 +559,7 @@ actor UsageHistoryStore {
         } else {
             older = rekeyedDuplicate
         }
+        rekeyedCanonical.lowQuotaCycles.merge(older.lowQuotaCycles, uniquingKeysWith: max)
         for (metricID, point) in older.metricObservations {
             if let existing = rekeyedCanonical.metricObservations[metricID],
                existing.recordedAt >= point.recordedAt { continue }
@@ -812,6 +828,37 @@ actor UsageHistoryStore {
         archive.detectorStates[account.id] = state
     }
 
+    private func detectLowQuota(snapshot: UsageSnapshot, account: MonitoredAccount,
+                                threshold: Int?, now: Date, archive: inout UsageHistoryArchive) {
+        guard let threshold, var state = archive.detectorStates[account.id] else { return }
+        var limits = snapshot.usageWindows.filter { $0.usedPercent.isFinite }.map {
+            ($0.metricID, $0.displayTitle, $0.remainingPercent, $0.resetsAt)
+        }
+        if let balance = snapshot.apiBalance, let end = balance.nextBoundary,
+           let percent = balance.remainingPercent(at: now) {
+            limits.append(("api-balance", balance.title, percent, end))
+        }
+        let low = limits.filter { $0.3 > max(now, snapshot.fetchedAt) && $0.2 <= Double(threshold) }
+        // A notification waiting for permission must not outlive a recovery or hidden limit.
+        archive.pendingNotifications.removeAll { event in
+            guard event.kind == .lowQuota, event.accountID == account.id else { return false }
+            return event.threshold != threshold || !low.contains { $0.0 == event.metricID }
+        }
+        for (id, title, percent, reset) in low {
+            // The original deadline prevents a slightly drifting reset time from firing twice.
+            if let previous = state.lowQuotaCycles[id],
+               previous > snapshot.fetchedAt || abs(reset.timeIntervalSince(previous)) < 120 { continue }
+            state.lowQuotaCycles[id] = reset
+            enqueue(kind: .lowQuota, accountID: account.id, title: "Low quota",
+                    body: "\(account.resolvedDisplayName) · \(title) has \(Int(percent.rounded()))% left.",
+                    createdAt: snapshot.fetchedAt,
+                    deduplicationKey: "low:\(account.id):\(id):\(cycleBucket(reset))",
+                    notificationsEnabled: true, archive: &archive, metricID: id,
+                    validUntil: reset, threshold: threshold)
+        }
+        archive.detectorStates[account.id] = state
+    }
+
     private func detectQuotaResets(previousPoints: [String: UsageHistoryPoint],
                                    currentPoints: [UsageHistoryPoint],
                                    account: MonitoredAccount, sourceIdentity: String,
@@ -908,7 +955,8 @@ actor UsageHistoryStore {
     private func enqueue(kind: UsageNotificationEvent.Kind, accountID: UUID,
                          title: String, body: String, createdAt: Date,
                          deduplicationKey: String, notificationsEnabled: Bool,
-                         archive: inout UsageHistoryArchive) {
+                         archive: inout UsageHistoryArchive, metricID: String? = nil,
+                         validUntil: Date? = nil, threshold: Int? = nil) {
         guard notificationsEnabled else { return }
         guard archive.notificationDeduplicationKeys[deduplicationKey] == nil else { return }
         let event = UsageNotificationEvent(
@@ -918,7 +966,7 @@ actor UsageHistoryStore {
             title: title,
             body: body,
             createdAt: createdAt,
-            deduplicationKey: deduplicationKey
+            deduplicationKey: deduplicationKey, metricID: metricID, validUntil: validUntil, threshold: threshold
         )
         archive.notificationDeduplicationKeys[deduplicationKey] = createdAt
         archive.pendingNotifications.append(event)
@@ -988,13 +1036,17 @@ actor UsageHistoryStore {
         let historyCutoff = now.addingTimeInterval(-activeRetentionInterval)
         let pendingCutoff = now.addingTimeInterval(-Self.pendingNotificationLifetime)
         archive.points.removeAll { $0.recordedAt < historyCutoff }
-        archive.pendingNotifications.removeAll { $0.createdAt < pendingCutoff }
+        archive.pendingNotifications.removeAll {
+            $0.createdAt < pendingCutoff || ($0.validUntil ?? .distantFuture) <= now
+                || ($0.kind == .lowQuota && now.timeIntervalSince($0.createdAt) > 3600)
+        }
         archive.deliveredNotificationIDs = archive.deliveredNotificationIDs.filter { $0.value >= historyCutoff }
         archive.notificationDeduplicationKeys = archive.notificationDeduplicationKeys.filter {
             $0.value >= historyCutoff
         }
         for accountID in archive.detectorStates.keys {
             guard var state = archive.detectorStates[accountID] else { continue }
+            state.lowQuotaCycles = state.lowQuotaCycles.filter { $0.value >= historyCutoff }
             state.metricObservations = state.metricObservations.filter {
                 $0.value.recordedAt >= historyCutoff
             }

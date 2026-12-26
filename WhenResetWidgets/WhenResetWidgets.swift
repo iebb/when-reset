@@ -26,7 +26,11 @@ struct WidgetAccountEntity: AppEntity, Hashable, Sendable {
     var providerName: String
 
     var displayRepresentation: DisplayRepresentation {
-        DisplayRepresentation(title: "\(name)", subtitle: "\(providerName)")
+        if SharedSnapshotStore.hidesAccountNames {
+            let provider = WidgetDataCatalog.snapshots().first { $0.accountID.uuidString == id }?.providerName
+            return DisplayRepresentation(title: "\(provider ?? "Account")")
+        }
+        return DisplayRepresentation(title: "\(name)", subtitle: "\(providerName)")
     }
 }
 
@@ -51,7 +55,10 @@ struct WidgetMetricEntity: AppEntity, Hashable, Sendable {
     var accountName: String
 
     var displayRepresentation: DisplayRepresentation {
-        DisplayRepresentation(title: "\(name)", subtitle: "\(accountName)")
+        if SharedSnapshotStore.hidesAccountNames {
+            return DisplayRepresentation(title: "\(name)")
+        }
+        return DisplayRepresentation(title: "\(name)", subtitle: "\(accountName)")
     }
 }
 
@@ -144,7 +151,10 @@ struct UsageLockScreenConfigurationIntent: WidgetConfigurationIntent {
 }
 
 private enum WidgetDataCatalog {
-    static func snapshots() -> [UsageSnapshot] { SharedSnapshotStore.load() }
+    static func snapshots() -> [UsageSnapshot] {
+        let hide = SharedSnapshotStore.hidesAccountNames
+        return SharedSnapshotStore.load().map { $0.forExternalDisplay(hideNames: hide) }
+    }
 
     static func accounts() -> [WidgetAccountEntity] {
         snapshots().map {
@@ -177,12 +187,6 @@ private enum WidgetDataCatalog {
     static func metricEntityID(accountID: UUID, metricID: String) -> String {
         "\(accountID.uuidString)|\(metricID)"
     }
-
-    static func history(accountID: UUID, metricID: String, now: Date) -> [UsageHistoryPoint] {
-        SharedSnapshotStore.loadHistoryPoints(now: now).filter {
-            $0.accountID == accountID && $0.metricID == metricID
-        }
-    }
 }
 
 private struct WidgetMetricTarget: Hashable, Sendable {
@@ -207,22 +211,18 @@ private struct WidgetMetricTarget: Hashable, Sendable {
                                resetCount: nil, grantedAt: nil, apiBalance: nil)
         }
         if let credit = snapshot.nextBankedResetCredit(after: date), let expiry = credit.expiresAt {
-            let activeCreditCount = snapshot.availableResetCredits.filter { credit in
-                credit.expiresAt.map { $0 > date } ?? true
-            }.count
             result.append(.init(kind: .bankedReset, metricID: "banked-resets", title: "Banked resets",
                                 expiresAt: expiry, remainingPercent: nil,
-                                resetCount: max(snapshot.availableResetCount,
-                                                activeCreditCount),
+                                resetCount: snapshot.remainingResetCount(at: date),
                                 grantedAt: credit.grantedAt, apiBalance: nil))
         }
-        if let balance = snapshot.apiBalance {
+        if let balance = snapshot.apiBalance, !balance.isExpired(at: date) {
             result.append(.init(
                 kind: .apiBalance,
                 metricID: "api-balance",
                 title: balance.title,
-                expiresAt: balance.periodEnd,
-                remainingPercent: balance.fractionRemaining.map { $0 * 100 },
+                expiresAt: balance.nextBoundary,
+                remainingPercent: balance.remainingPercent(at: date),
                 resetCount: nil,
                 grantedAt: balance.periodStart,
                 apiBalance: balance
@@ -374,6 +374,7 @@ private extension APIBalance {
 }
 
 private struct UsageEntry: TimelineEntry {
+    static let placeholderID = UUID(uuidString: "00000000-0000-4000-8000-000000000000")!
     var date: Date
     var snapshot: UsageSnapshot
     var target: WidgetMetricTarget
@@ -387,7 +388,9 @@ private enum WidgetEntryResolver {
                         homeStyle: HomeWidgetDisplayStyle = .automatic,
                         displayStyle: LockScreenDisplayStyle = .automatic,
                         usesPreviewData: Bool = false,
-                        now: Date = .now) -> UsageEntry {
+                        now: Date = .now,
+                        snapshots: [UsageSnapshot]? = nil,
+                        points: [UsageHistoryPoint]? = nil) -> UsageEntry {
         if usesPreviewData {
             let snapshot = UsageSnapshot.preview
             let target = WidgetMetricTarget.targets(for: snapshot, after: now).first
@@ -398,7 +401,7 @@ private enum WidgetEntryResolver {
                               history: previewHistory(snapshot: snapshot, target: target, now: now))
         }
 
-        let stored = SharedSnapshotStore.load()
+        let stored = snapshots ?? WidgetDataCatalog.snapshots()
         let requestedAccountID = account?.id ?? metric?.accountID
         guard !stored.isEmpty else {
             return unavailableEntry(
@@ -451,11 +454,9 @@ private enum WidgetEntryResolver {
             target = futureTargets.first
                 ?? .unavailable(at: now)
         }
-        let history = WidgetDataCatalog.history(
-            accountID: snapshot.accountID,
-            metricID: target.metricID,
-            now: now
-        )
+        let history = target.kind == .quota ? (points ?? SharedSnapshotStore.loadHistoryPoints(now: now)).filter {
+            $0.accountID == snapshot.accountID && $0.metricID == target.metricID
+        } : []
         return UsageEntry(date: now, snapshot: snapshot, target: target,
                           homeStyle: homeStyle,
                           displayStyle: displayStyle, history: history)
@@ -470,11 +471,10 @@ private enum WidgetEntryResolver {
         displayStyle: LockScreenDisplayStyle,
         now: Date
     ) -> UsageEntry {
-        let fallbackID = UUID(uuidString: "00000000-0000-4000-8000-000000000000") ?? UUID()
         let snapshot = UsageSnapshot(
-            accountID: accountID.flatMap { UUID(uuidString: $0) } ?? fallbackID,
-            providerName: providerName,
-            accountName: accountName,
+            accountID: accountID.flatMap { UUID(uuidString: $0) } ?? UsageEntry.placeholderID,
+            providerName: SharedSnapshotStore.hidesAccountNames ? "When Reset" : providerName,
+            accountName: SharedSnapshotStore.hidesAccountNames ? "Account unavailable" : accountName,
             accountProviderID: nil,
             accountSymbolName: "clock.arrow.circlepath",
             plan: nil,
@@ -548,9 +548,8 @@ private struct UsageWidgetProvider: AppIntentTimelineProvider {
     }
 
     func timeline(for configuration: UsageWidgetConfigurationIntent, in context: Context) async -> Timeline<UsageEntry> {
-        let entry = WidgetEntryResolver.resolve(account: configuration.account, metric: configuration.metric,
-                                                homeStyle: configuration.appearance)
-        return Timeline(entries: [entry], policy: .after(WidgetTimelinePolicy.reloadDate(for: entry)))
+        WidgetTimelinePolicy.timeline(account: configuration.account, metric: configuration.metric,
+                                      homeStyle: configuration.appearance)
     }
 }
 
@@ -569,18 +568,35 @@ private struct UsageLockScreenWidgetProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: UsageLockScreenConfigurationIntent,
                   in context: Context) async -> Timeline<UsageEntry> {
-        let entry = WidgetEntryResolver.resolve(account: configuration.account, metric: configuration.metric,
-                                                displayStyle: configuration.displayStyle)
-        return Timeline(entries: [entry], policy: .after(WidgetTimelinePolicy.reloadDate(for: entry)))
+        WidgetTimelinePolicy.timeline(account: configuration.account, metric: configuration.metric,
+                                      displayStyle: configuration.displayStyle)
     }
 }
 #endif
 
 private enum WidgetTimelinePolicy {
-    static func reloadDate(for entry: UsageEntry, now: Date = .now) -> Date {
-        let regularReload = now.addingTimeInterval(15 * 60)
-        guard let expiresAt = entry.target.expiresAt, expiresAt > now else { return regularReload }
-        return min(regularReload, expiresAt.addingTimeInterval(1))
+    static func timeline(account: WidgetAccountEntity?, metric: WidgetMetricEntity?,
+                         homeStyle: HomeWidgetDisplayStyle = .automatic,
+                         displayStyle: LockScreenDisplayStyle = .automatic) -> Timeline<UsageEntry> {
+        let now = Date.now
+        let stored = WidgetDataCatalog.snapshots()
+        // Decode history only once, even if several metrics expire close together.
+        let points = stored.isEmpty ? [] : SharedSnapshotStore.loadHistoryPoints(now: now)
+        func resolve(_ date: Date) -> UsageEntry {
+            WidgetEntryResolver.resolve(account: account, metric: metric, homeStyle: homeStyle,
+                                        displayStyle: displayStyle, now: date, snapshots: stored, points: points)
+        }
+        var entries = [resolve(now)]
+        let reload = now.addingTimeInterval(15 * 60)
+        // WidgetKit may defer a reload. Supply the new state at each intervening boundary.
+        while let last = entries.last, last.snapshot.accountID != UsageEntry.placeholderID, entries.count < 12 {
+            let stale = last.snapshot.fetchedAt.addingTimeInterval(3601)
+            let dates = [last.snapshot.nextChange(after: last.date), stale]
+            guard let next = dates.compactMap({ $0 }).filter({ $0 > last.date }).min(),
+                  next <= now.addingTimeInterval(3601) else { break }
+            entries.append(resolve(next))
+        }
+        return Timeline(entries: entries, policy: .after(reload))
     }
 }
 
@@ -588,7 +604,9 @@ struct UsageWidget: Widget {
     var body: some WidgetConfiguration {
         AppIntentConfiguration(kind: "UsageWidget", intent: UsageWidgetConfigurationIntent.self,
                                provider: UsageWidgetProvider()) { entry in
-            HomeWidgetView(entry: entry).containerBackground(.fill.tertiary, for: .widget)
+            HomeWidgetView(entry: entry)
+                .widgetURL(entry.accountURL)
+                .containerBackground(.fill.tertiary, for: .widget)
         }
         .configurationDisplayName("Usage limits")
         .description("Choose an account, quota, and market-inspired presentation.")
@@ -628,7 +646,38 @@ private struct HomeWidgetView: View {
     }
 }
 
+private struct WidgetRefreshLink: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: UsageEntry
+
+    var body: some View {
+        if let url = entry.refreshURL {
+            Link(destination: url) {
+                HStack(spacing: 3) {
+                    if entry.needsRefresh && family != .systemSmall {
+                        Text("Saved").font(.caption2.bold())
+                    }
+                    Image(systemName: entry.needsRefresh ? "arrow.clockwise.circle.fill" : "arrow.clockwise.circle")
+                        .font(.system(size: 19))
+                }
+                .frame(minWidth: 26, minHeight: 26)
+                .foregroundStyle(entry.needsRefresh ? Color.orange : Color.secondary)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(entry.needsRefresh ? "Saved data. Open and refresh account" : "Open and refresh account")
+        }
+    }
+}
+
 private extension UsageEntry {
+    var needsRefresh: Bool { target.kind == .unavailable || snapshot.isStale(at: date) }
+    var accountURL: URL? {
+        snapshot.accountID == Self.placeholderID ? nil : AccountLink(snapshot.accountID).url
+    }
+    var refreshURL: URL? {
+        accountURL == nil ? nil : AccountLink(snapshot.accountID, refresh: true).url
+    }
+
     var widgetValueText: String {
         target.compactValueLabel
     }
@@ -710,6 +759,7 @@ private struct MarketHomeWidgetView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                WidgetRefreshLink(entry: entry)
             }
 
             HStack(alignment: .lastTextBaseline, spacing: 8) {
@@ -902,6 +952,7 @@ private struct RingHomeWidgetView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            WidgetRefreshLink(entry: entry)
         }
     }
 
@@ -914,10 +965,7 @@ private struct RingHomeWidgetView: View {
                 .font(.headline)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            Text(entry.snapshot.providerName)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            WidgetRefreshLink(entry: entry)
         }
     }
 }
@@ -1147,12 +1195,7 @@ private struct GaugeAccountHeader: View {
                 .font(compact ? .caption.weight(.semibold) : .headline)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            if !compact {
-                Text(entry.snapshot.providerName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            WidgetRefreshLink(entry: entry)
         }
     }
 }
@@ -1285,17 +1328,7 @@ private struct HeatmapHomeWidgetView: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if family == .systemSmall {
-                    Image(systemName: "square.grid.2x2.fill")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Usage map")
-                } else {
-                    Label("Usage map", systemImage: "square.grid.2x2.fill")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                WidgetRefreshLink(entry: entry)
             }
 
             LazyVGrid(columns: columns, spacing: 7) {
@@ -1428,9 +1461,7 @@ private struct BoardHomeWidgetView: View {
                     }
                 }
                 Spacer(minLength: 0)
-                Text("USAGE")
-                    .font(.caption2.bold())
-                    .foregroundStyle(.secondary)
+                WidgetRefreshLink(entry: entry)
             }
 
             if family == .systemMedium {
@@ -1530,25 +1561,12 @@ private struct SmallHomeWidgetView: View {
 
                 Spacer(minLength: 4)
 
-                if entry.target.kind == .unavailable {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                } else if let expiresAt = entry.target.expiresAt {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        WidgetCountdown(expiry: expiresAt)
-                            .font(.caption.bold().monospacedDigit())
-                            .foregroundStyle(entry.widgetAccent)
-                            .minimumScaleFactor(0.65)
-                        Text(entry.target.kind == .bankedReset ? "EXPIRY" : "RESET")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.secondary)
-                    }
-                } else if entry.target.kind == .apiBalance {
-                    Image(systemName: "creditcard")
-                        .font(.caption.bold())
-                        .foregroundStyle(entry.widgetAccent)
-                }
+                WidgetRefreshLink(entry: entry)
+            }
+            if let expiresAt = entry.target.expiresAt {
+                WidgetCountdown(expiry: expiresAt)
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(entry.widgetAccent)
             }
 
             Spacer(minLength: 5)
@@ -1676,7 +1694,9 @@ struct UsageLockScreenWidget: Widget {
         AppIntentConfiguration(kind: "UsageLockScreenWidget",
                                intent: UsageLockScreenConfigurationIntent.self,
                                provider: UsageLockScreenWidgetProvider()) { entry in
-            LockWidgetView(entry: entry).containerBackground(.clear, for: .widget)
+            LockWidgetView(entry: entry)
+                .widgetURL(entry.needsRefresh ? entry.refreshURL : entry.accountURL)
+                .containerBackground(.clear, for: .widget)
         }
         .configurationDisplayName("Usage countdown")
         .description("Choose the account, quota, and Lock Screen style.")
@@ -1690,18 +1710,28 @@ private struct LockWidgetView: View {
 
     var body: some View {
         Group {
-            switch family {
-            case .accessoryCircular:
-                LockCircularView(entry: entry)
-            case .accessoryInline:
-                LockInlineView(entry: entry)
-            default:
-                LockRectangularView(entry: entry)
+            if entry.needsRefresh {
+                switch family {
+                case .accessoryCircular: Image(systemName: "arrow.clockwise.circle")
+                case .accessoryInline: Label("Refresh quota", systemImage: "arrow.clockwise")
+                default:
+                    VStack(alignment: .leading) {
+                        LockAccountHeader(snapshot: entry.snapshot)
+                        Text(entry.target.title).font(.caption).lineLimit(1)
+                        Label("Refresh quota", systemImage: "arrow.clockwise").font(.caption.bold())
+                    }
+                }
+            } else {
+                switch family {
+                case .accessoryCircular: LockCircularView(entry: entry)
+                case .accessoryInline: LockInlineView(entry: entry)
+                default: LockRectangularView(entry: entry)
+                }
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(entry.snapshot.resolvedAccountName), \(entry.target.title)")
-        .accessibilityValue(entry.target.accessibilityValue)
+        .accessibilityValue(entry.needsRefresh ? "Refresh quota" : entry.target.accessibilityValue)
     }
 }
 
@@ -1871,21 +1901,22 @@ struct UsageLiveActivity: Widget {
                 .activityBackgroundTint(.black)
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
-            DynamicIsland {
+            let active = context.state.displayTargets(at: .now, hideNames: SharedSnapshotStore.hidesAccountNames)
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    if let target = context.state.targets.first { LiveProviderStack(target: target, expanded: true) }
+                    if let target = active.first { LiveProviderStack(target: target, expanded: true) }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    if let target = context.state.targets.first {
+                    if let target = active.first {
                         LiveActivityCountdown(expiry: target.expiresAt)
                             .font(.headline).foregroundStyle(.white)
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if let target = context.state.targets.first {
+                    if let target = active.first {
                         VStack(alignment: .leading, spacing: 7) {
                             LivePrimaryIslandDetail(target: target)
-                            let secondary = Array(context.state.targets.dropFirst().prefix(3))
+                            let secondary = Array(active.dropFirst().prefix(3))
                             if !secondary.isEmpty {
                                 HStack(spacing: 7) {
                                     ForEach(secondary) { LiveIslandMiniTarget(target: $0) }
@@ -1895,9 +1926,10 @@ struct UsageLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                if let target = context.state.targets.first { LiveProviderStack(target: target) }
+                if let target = active.first { LiveProviderStack(target: target) }
+                else { Image(systemName: "arrow.clockwise") }
             } compactTrailing: {
-                if let target = context.state.targets.first {
+                if let target = active.first {
                     LiveActivityCountdown(expiry: target.expiresAt)
                         .font(.system(size: 12, weight: .bold, design: .rounded))
                         .minimumScaleFactor(0.78)
@@ -1905,7 +1937,7 @@ struct UsageLiveActivity: Widget {
                         .foregroundStyle(.white)
                 }
             } minimal: {
-                if let target = context.state.targets.first {
+                if let target = active.first {
                     ProviderMark(providerID: target.providerID, symbolName: target.accountSymbolName)
                 }
             }
@@ -2029,7 +2061,7 @@ private struct LiveActivityCountdown: View {
                  countsDown: true, showsHours: true)
                 .contentTransition(.numericText(countsDown: true))
         case .expired:
-            Text("0:00")
+            Text("Refresh")
         }
     }
 }
@@ -2039,13 +2071,13 @@ private struct LiveLockView: View {
     let state: UsageActivityAttributes.ContentState
 
     var body: some View {
-        let ordered = UsageActivityTarget.ordered(state.targets)
+        let ordered = state.displayTargets(at: .now, hideNames: SharedSnapshotStore.hidesAccountNames)
         VStack(spacing: 8) {
             if let primary = ordered.first {
                 LiveHeroTargetCard(target: primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text("No matching resets").frame(maxWidth: .infinity, alignment: .leading)
+                Text("Open When Reset to refresh").frame(maxWidth: .infinity, alignment: .leading)
             }
             let secondaryLimit = dynamicTypeSize.isAccessibilitySize ? 1 : 3
             let secondary = Array(ordered.dropFirst().prefix(secondaryLimit))
@@ -2142,7 +2174,7 @@ private struct WidgetCountdown: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            Text(CountdownDisplay.widgetString(until: expiry, from: context.date)).monospacedDigit()
+            Text(expiry <= context.date ? "Refresh" : CountdownDisplay.widgetString(until: expiry, from: context.date)).monospacedDigit()
         }
         .lineLimit(1)
     }

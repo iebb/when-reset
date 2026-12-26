@@ -1,6 +1,6 @@
 # When Reset
 
-A small SwiftUI iOS monitor for AI coding usage limits and reset times.
+A SwiftUI iOS and macOS monitor for AI coding usage limits and reset times.
 
 ## Features
 
@@ -23,16 +23,29 @@ A small SwiftUI iOS monitor for AI coding usage limits and reset times.
 - New API-compatible key allowance, usage, remaining balance, and expiry
 - Experimental Antigravity OAuth quota monitoring for Gemini, Claude, and GPT pools
 - A generic on-device HTTPS usage adapter, including Sub2API-style `/v1/usage` responses
+- CLIProxyAPI account discovery and quota monitoring for proxy-hosted Codex, Claude, and Antigravity sign-ins
 - Magpie account discovery, cached quota windows, and banked reset credits
+- Account and provider search, quota-status filters, persistent sorting, and a cross-account quota overview on iOS and macOS
+- Saved-data and overdue-reset labels, shared in-flight account requests, and at most four concurrent bulk account refreshes
 - Provider marks in the app, widgets, and Live Activity
 - Duration-classified 5-hour and weekly usage windows with live countdowns
 - Nearest banked reset expiry with a day-aware countdown and exact local time
 - Home Screen widgets in selectable Market chart, Quota ring, Quota board, Gauge, and Heatmap styles, with automatic family-aware layouts
 - Small, medium, and large Home Screen widgets on iOS and macOS, plus Lock Screen, Dynamic Island, and Live Activity views
-- Accounts and tokens synchronized through iCloud Keychain; sanitized snapshots in an App Group
+- Accounts and credentials can sync through iCloud Keychain. The app shares usage snapshots with its widgets through an App Group.
 - Optional encrypted server-side quota monitoring and hourly silent refresh hints through Cloudflare Workers or your own Linux server
 - Optional WebAuthn passkey access to the private dashboard, including iCloud Keychain-backed passkeys on Apple devices
 - Per-quota usage charts for the last 24 hours, 7 days, or 30 days
+
+## Using the dashboard
+
+- **Compare** ranks accounts by the percentage left on the most restrictive applicable limit. Pick a provider or model pool to narrow the list. Demo accounts, failed refreshes, readings over an hour old and unconfirmed resets are excluded.
+- **Timeline** groups upcoming quota resets, credit expirations, budget periods and key expirations by local date. Select an event or comparison result to open its account.
+- **Forecasts** appear when at least four real readings in one cycle span 15 minutes or more and show a drop of at least two percentage points. Estimates use up to six hours of recent history and assume the same pace continues.
+- **Low quota alert** is off by default. Turn it on in account settings and choose a threshold from 1% to 100%. Each visible limit can alert once per cycle after a successful refresh.
+- **Smart refresh** is on by default. It checks overdue limits while the app is active and stale readings on return. Failed checks back off from one minute to 30 minutes. Manual refresh stays available.
+- **Widgets** open the selected account. Use the refresh arrow to open the app and update that account. An orange arrow marks saved or unavailable data.
+- **Hide account names** in Settings replaces account names and email addresses with provider names on widgets, Live Activities and the Mac menu bar. Names stay visible in the app and in notifications.
 
 ## Build
 
@@ -41,7 +54,7 @@ A small SwiftUI iOS monitor for AI coding usage limits and reset times.
 3. Select your development team for the app and widget targets.
 4. The app uses `ad.neko.when`, its widget extension, and the `group.ad.neko.when` App Group.
 5. Enable Push Notifications for the app identifier and regenerate the development and App Store provisioning profiles.
-6. Build on an iOS 17+ device or simulator.
+6. Build for an iOS 17+ device or simulator, or choose My Mac for native macOS 14+.
 
 Keep code signing enabled when testing account linking in Simulator. An unsigned build
 (`CODE_SIGNING_ALLOWED=NO`) cannot access Keychain and fails with OSStatus `-34018` after
@@ -90,11 +103,12 @@ the variable after investigating; never put the private key in the variable or r
 - OpenRouter reads the authenticated key's official credit-limit response, including its stable creator identity and daily, weekly, or monthly limit period when configured. Fireworks AI resolves the key's official account resource before reading account quotas, including the monthly USD spend limit when present. Both use fixed provider hosts and can opt in to self-hosted Worker monitoring.
 - DeepSeek reads its official user-balance response and prefers USD when the service returns both USD and CNY balances. Poe reads the official current point balance. Neither response documents a reset timestamp, so When Reset displays the available balance without inventing a reset date. Both fixed-host integrations can opt in to self-hosted Worker monitoring.
 - OpenAI and Anthropic billing use their organization Cost APIs and require Admin API keys; standard inference keys cannot read organization billing. Without an optional monthly budget, When Reset displays month-to-date spend instead of inventing a remaining balance. Their fixed-host integrations can opt in to self-hosted Worker monitoring.
-- New API-compatible accounts read `/v1/dashboard/billing/subscription` and `/v1/dashboard/billing/usage` from the user-selected HTTPS origin. The custom origin and key remain on-device.
-- Ollama Cloud currently exposes quota windows on its signed-in settings page, not through its API-key endpoints. Its session cookie therefore remains on-device.
-- Antigravity uses Google OAuth and internal Cloud Code Assist quota endpoints. The mobile callback is completed by pasting the localhost URL, and its tokens remain on-device because the protocol is experimental.
-- Compatible API accounts issue only `GET` requests to the exact user-entered HTTPS endpoint (or loopback HTTP), send a bearer key, cap responses at 1 MiB, and require explicit percentages or counters plus future reset timestamps. Their URL and key remain on-device.
+- New API-compatible accounts read `/v1/dashboard/billing/subscription` and `/v1/dashboard/billing/usage` from the user-selected HTTPS origin. The custom origin and key can sync via iCloud Keychain and are excluded from Worker monitoring.
+- Ollama Cloud currently exposes quota windows on its signed-in settings page, not through its API-key endpoints. Its session cookie can sync via iCloud Keychain and is excluded from Worker monitoring.
+- Antigravity uses Google OAuth and internal Cloud Code Assist quota endpoints. The mobile callback is completed by pasting the localhost URL, and its tokens can sync via iCloud Keychain. Worker monitoring is unavailable.
+- Compatible API accounts issue only `GET` requests to the exact user-entered HTTPS endpoint (or loopback HTTP), send a bearer key, cap responses at 1 MiB, and require explicit percentages or counters plus future reset timestamps. Their URL and key can sync via iCloud Keychain and are excluded from Worker monitoring.
 - To connect Magpie, choose **Add account → Magpie**, enter the gateway URL, discover accounts, and select one. On the same Mac, use `http://127.0.0.1:3425`. From an iPhone or another computer, use the gateway’s HTTPS address and a key with quota access. When Reset reads `/v1/magpie/quotas?kept=1` on-device. If discovery is empty, refresh Usage in Magpie to populate its cache. Accounts need a timed quota window or banked reset credits to appear.
+- CLIProxyAPI uses your server's management key to list active runtime accounts and forward quota requests through `/v0/management/api-call`. It supports Codex, Claude (including model-specific weekly windows), and Antigravity quota groups. Provider tokens stay on the proxy; the management key and selected routing metadata use iCloud Keychain. Server URLs require HTTPS, with HTTP permitted only on loopback. When Reset never downloads auth files, consumes reset credits, or changes proxy configuration. Antigravity requires a project ID if discovery does not expose one. Worker polling and device uploads are unavailable for this provider. See [setup and the 15 improvements](docs/quota-improvements.md).
 
 When Reset tracks recurring coding-plan allowances and explicitly linked API billing accounts. The private and first-party-compatible integrations may change without notice. No provider token is written to app snapshots, logs, or user defaults.
 

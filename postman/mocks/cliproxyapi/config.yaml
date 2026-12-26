@@ -1,0 +1,9 @@
+version: 1
+name: CLIProxyAPI quota fixtures
+slug: cliproxyapi-quota-fixtures
+protocol: http
+interceptRequests: true
+scenarios:
+  - name: default
+    path: ./default.js
+    default: true
