@@ -114,10 +114,10 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     name: Upload ${{ matrix.platform }}
-    runs-on: macos-26
+    runs-on: ${{ matrix.platform == 'ios' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 90
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      DEVELOPER_DIR: ${{ matrix.platform == 'ios' && '/Applications/Xcode_27.2.app/Contents/Developer' || '/Applications/Xcode_26.5.app/Contents/Developer' }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -234,6 +234,10 @@ jobs:
           fi
 
           echo "archive_path=$archive_path" >> "$GITHUB_ENV"
+
+      - name: Check the archived iOS app and widget before upload
+        if: matrix.platform == 'ios'
+        run: bash .github/scripts/verify-ios-sdk.sh "$archive_path/Products/Applications/WhenReset.app"
 
       - name: Upload to App Store Connect
         env:
